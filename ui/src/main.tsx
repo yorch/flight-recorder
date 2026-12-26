@@ -2,11 +2,12 @@ import { StrictMode, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { KeyHelp } from './components/KeyHelp.tsx';
 import { Rail, rosterOf } from './components/Rail.tsx';
-import { isEditable, neighbour, resolveKey } from './lib/keys.ts';
+import { isEditable, neighbour, resolveKey, shortcutsEnabled } from './lib/keys.ts';
 import { currentParams, nav, type Route, replaceQuery, useRoute } from './lib/router.ts';
 import { runsSnapshot } from './lib/runsStore.ts';
 import { RUN_TABS, withTab } from './lib/tabs.ts';
 import { NewRun } from './pages/NewRun.tsx';
+import { NotFound } from './pages/NotFound.tsx';
 import { RunDetailPage } from './pages/RunDetail.tsx';
 import { RunsList } from './pages/RunsList.tsx';
 import './styles/tokens.css';
@@ -28,7 +29,7 @@ function useShortcuts(route: Route, onHelp: () => void) {
   routeRef.current = route;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (document.querySelector('dialog[open]')) return;
+      if (!shortcutsEnabled() || document.querySelector('dialog[open]')) return;
       const { action, pending: next } = resolveKey(
         { key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey, editable: isEditable(e.target) },
         pending.current,
@@ -59,11 +60,22 @@ function useShortcuts(route: Route, onHelp: () => void) {
   }, [onHelp]);
 }
 
+/** After a page change, start reading at the new page's heading instead of the document body. */
+function useRouteFocus(route: Route) {
+  const shown = useRef(route);
+  useEffect(() => {
+    if (shown.current === route) return;
+    shown.current = route;
+    document.querySelector<HTMLElement>('#canvas h1')?.focus();
+  }, [route]);
+}
+
 function App() {
   const route = useRoute();
   const [help, setHelp] = useState(false);
   const openHelp = useRef(() => setHelp(true)).current;
   useShortcuts(route, openHelp);
+  useRouteFocus(route);
   return (
     <div className="console">
       <button
@@ -81,6 +93,7 @@ function App() {
         {route.name === 'list' && <RunsList />}
         {route.name === 'new' && <NewRun />}
         {route.name === 'run' && <RunDetailPage key={route.id} id={route.id} />}
+        {route.name === 'notfound' && <NotFound title="Page not found">This address does not match any page of the console.</NotFound>}
       </main>
       <KeyHelp open={help} onClose={() => setHelp(false)} />
     </div>

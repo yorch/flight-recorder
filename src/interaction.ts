@@ -1,9 +1,12 @@
 import { errors, type Locator, type Page } from 'playwright-core';
+import { raceAbort } from './agent/abort.ts';
+import { testRegex } from './bounded-regex.ts';
+import type { Expectation } from './config.ts';
 import type { Cursor } from './cursor.ts';
 import type { ActionKind, ActionMode, EventLog, Point, Size, Status } from './events.ts';
 import { clampToScreen } from './geometry.ts';
-import { redact } from './secrets.ts';
-import type { Session } from './session.ts';
+import { expandForCheck, expandForUrlCheck } from './secrets.ts';
+import { DialogOpened, type Session } from './session.ts';
 
 export class AssertionFailure extends Error {}
 
@@ -20,6 +23,91 @@ export function navigationError(url: string, status: number | null, headers: Rec
 
 type StepMeta = { step_id: string; label: string; action: ActionKind; mode: ActionMode; plan_step?: string | null };
 type AriaRole = Parameters<Page['getByRole']>[0];
+/**
+ * Performs one input inside a step. `completes` means the action is done once this input is delivered,
+ * so a dialog it opens (a click on a confirm() button) is its effect and not a failure.
+ */
+type Act = <T>(work: () => Promise<T>, completes?: boolean) => Promise<T>;
+
+const ACTION_MAX_MS = 60_000; // above every timeout inside an action; bounds calls that have none (mouse, keyboard)
+const ASSERT_TIMEOUT_MS = 5_000;
+const POLL_MS = 100;
+const KEY_DELAY_MS = 40;
+const TYPING_MS = 15_000; // a long text is typed faster, so that it fits here
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const byRole = (page: Page, role: string, name: string): Locator => page.getByRole(role as AriaRole, { name, exact: true });
+
+async function waitVisible(el: Locator, what: string, timeoutMs: number): Promise<void> {
+  try {
+    await el.waitFor({ state: 'visible', timeout: timeoutMs });
+  } catch (err) {
+    if (err instanceof errors.TimeoutError) throw new AssertionFailure(`Expected ${what} to be visible`);
+    throw err;
+  }
+}
+
+async function waitText(el: Locator, what: string, contains: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  try {
+    for (;;) {
+      // biome-ignore lint/performance/useDomNodeTextContent: innerText is the visible text the spec requires
+      const text = await el.innerText({ timeout: Math.max(1, deadline - Date.now()) });
+      if (text.includes(contains) && (await el.isVisible())) return;
+      if (Date.now() >= deadline) break;
+      await sleep(POLL_MS);
+    }
+  } catch (err) {
+    if (!(err instanceof errors.TimeoutError)) throw err;
+  }
+  throw new AssertionFailure(`Expected ${what} to contain "${contains}"`);
+}
+
+async function waitUrl(session: Session, matches: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (let tested: string | null = null; ; await sleep(POLL_MS)) {
+    const url = session.page.url();
+    if (url !== tested && testRegex(matches, url)) return;
+    tested = url;
+    if (Date.now() >= deadline) throw new AssertionFailure(`Expected URL to match ${matches}, got ${url}`);
+  }
+}
+
+/**
+ * Evaluates one `spec.expect` entry (§6.4) with the same waits as the assert_* actions; {{secret:NAME}} stands
+ * for the real value. False when it cannot be evaluated; rejects only with the signal's reason.
+ */
+export async function checkExpectation(
+  session: Session,
+  e: Expectation,
+  { timeoutMs = ASSERT_TIMEOUT_MS, signal }: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<boolean> {
+  try {
+    if (e.kind === 'url') {
+      await raceAbort(waitUrl(session, expandForUrlCheck(e.matches), timeoutMs), signal);
+      return true;
+    }
+    const what = `${e.role} "${e.name}"`;
+    const el = byRole(session.page, e.role, expandForCheck(e.name));
+    const check = () =>
+      e.kind === 'visible' ? waitVisible(el, what, timeoutMs) : waitText(el, what, expandForCheck(e.contains), timeoutMs);
+    await session.guard(check, { ms: timeoutMs + 1_000, signal });
+    return true;
+  } catch {
+    signal?.throwIfAborted();
+    return false;
+  }
+}
+
+export interface EngineDeps {
+  session: Session;
+  cursor: Cursor;
+  log: EventLog;
+  screen: Size;
+  isAllowedUrl: (url: string) => boolean;
+  /** Ends the action in flight (cancel, wall clock): it is logged as FAILED and rejects with the signal's reason. */
+  signal?: AbortSignal;
+}
 
 export class InteractionEngine {
   private readonly session: Session;
@@ -27,33 +115,56 @@ export class InteractionEngine {
   private readonly log: EventLog;
   private readonly screen: Size;
   private readonly isAllowedUrl: (url: string) => boolean;
+  private readonly signal: AbortSignal | undefined;
 
-  constructor(deps: { session: Session; cursor: Cursor; log: EventLog; screen: Size; isAllowedUrl: (url: string) => boolean }) {
+  constructor(deps: EngineDeps) {
     this.session = deps.session;
     this.cursor = deps.cursor;
     this.log = deps.log;
     this.screen = deps.screen;
     this.isAllowedUrl = deps.isAllowedUrl;
+    this.signal = deps.signal;
   }
 
   private get page(): Page {
     return this.session.page;
   }
 
-  private async step(meta: StepMeta, fn: () => Promise<void>): Promise<void> {
+  /** False once step() has closed the step: whatever it abandoned must not log or act. */
+  private isOpen(stepId: string): boolean {
+    const last = this.log.events.findLast((e) => e.type === 'ACTION_START' || e.type === 'ACTION_END');
+    return last?.type === 'ACTION_START' && last.step_id === stepId;
+  }
+
+  /**
+   * Every action goes through here, and only this emits its ACTION_END. The signal interrupts any action;
+   * one that uses the page (`onPage`) is also bounded and interrupted by dialogs.
+   */
+  private async step(meta: StepMeta, fn: (act: Act) => Promise<void>, onPage = true): Promise<void> {
     this.log.emit({ type: 'ACTION_START', ...meta });
+    let delivered = false;
+    const act: Act = async (work, completes = true) => {
+      if (!this.isOpen(meta.step_id)) throw new Error('The action has already ended');
+      this.signal?.throwIfAborted();
+      this.session.assertNoDialog();
+      delivered = completes;
+      return work();
+    };
     try {
-      await fn();
-      this.log.emit({ type: 'ACTION_END', step_id: meta.step_id, status: 'PASSED' });
+      this.signal?.throwIfAborted();
+      if (onPage) {
+        await this.session
+          .guard(() => fn(act), { ms: ACTION_MAX_MS, signal: this.signal })
+          .catch((err) => {
+            if (!(delivered && err instanceof DialogOpened)) throw err;
+          });
+      } else await raceAbort(fn(act), this.signal);
     } catch (err) {
-      this.log.emit({
-        type: 'ACTION_END',
-        step_id: meta.step_id,
-        status: 'FAILED',
-        error: redact(err instanceof Error ? err.message : String(err)),
-      });
+      const error = err instanceof Error ? err.message : String(err);
+      this.log.emit({ type: 'ACTION_END', step_id: meta.step_id, status: 'FAILED', error });
       throw err;
     }
+    this.log.emit({ type: 'ACTION_END', step_id: meta.step_id, status: 'PASSED' });
   }
 
   /** Scrolls the element into view, logs its on-screen box, and optionally glides the cursor to it. */
@@ -62,7 +173,7 @@ export class InteractionEngine {
     const box = await el.boundingBox();
     if (!box) throw new Error('Element has no bounding box (not visible)');
     const point = { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
-    this.log.emit({ type: 'ACTION_TARGET', step_id: stepId, point, box });
+    if (this.isOpen(stepId)) this.log.emit({ type: 'ACTION_TARGET', step_id: stepId, point, box });
     if (glide) await this.cursor.glideTo(point);
   }
 
@@ -73,36 +184,27 @@ export class InteractionEngine {
     return point;
   }
 
-  private async visible(el: Locator, what: string, timeoutMs: number): Promise<void> {
-    try {
-      await el.waitFor({ state: 'visible', timeout: timeoutMs });
-    } catch (err) {
-      if (err instanceof errors.TimeoutError) throw new AssertionFailure(`Expected ${what} to be visible`);
-      throw err;
-    }
-  }
-
   navigate(stepId: string, label: string, url: string, planStep?: string | null) {
-    return this.step({ step_id: stepId, label, action: 'navigate', mode: 'PAGE', plan_step: planStep ?? null }, async () => {
+    return this.step({ step_id: stepId, label, action: 'navigate', mode: 'PAGE', plan_step: planStep ?? null }, async (act) => {
       if (!this.isAllowedUrl(url)) throw new Error(`URL not in allowlist: ${url}`);
-      const res = await this.page.goto(url, { waitUntil: 'load' });
+      const res = await act(() => this.page.goto(url, { waitUntil: 'load' }));
       const err = res && navigationError(url, res.status(), res.headers());
       if (err) throw new Error(err);
     });
   }
 
   click(stepId: string, label: string, ref: string, planStep?: string | null) {
-    return this.step({ step_id: stepId, label, action: 'click', mode: 'ELEMENT', plan_step: planStep ?? null }, async () => {
+    return this.step({ step_id: stepId, label, action: 'click', mode: 'ELEMENT', plan_step: planStep ?? null }, async (act) => {
       const el = this.page.getByRef(ref);
       await this.target(stepId, el, true);
-      await el.click();
+      await act(() => el.click());
     });
   }
 
   clickAt(stepId: string, label: string, screenPoint: Point, planStep?: string | null) {
-    return this.step({ step_id: stepId, label, action: 'click', mode: 'COORDINATE', plan_step: planStep ?? null }, async () => {
+    return this.step({ step_id: stepId, label, action: 'click', mode: 'COORDINATE', plan_step: planStep ?? null }, async (act) => {
       const p = await this.pointAt(stepId, screenPoint);
-      await this.page.mouse.click(p.x, p.y);
+      await act(() => this.page.mouse.click(p.x, p.y));
     });
   }
 
@@ -116,75 +218,93 @@ export class InteractionEngine {
     resolve?: (el: Locator) => Promise<string>,
     planStep?: string | null,
   ) {
-    return this.step({ step_id: stepId, label, action: 'type', mode: 'ELEMENT', plan_step: planStep ?? null }, async () => {
+    return this.step({ step_id: stepId, label, action: 'type', mode: 'ELEMENT', plan_step: planStep ?? null }, async (act) => {
       const el = this.page.getByRef(ref);
       const value = resolve ? await resolve(el) : text;
       await this.target(stepId, el, true);
-      await el.click();
-      if (mode === 'replace') await el.fill('');
-      else await el.press('End');
-      await el.pressSequentially(value, { delay: 40 });
+      await act(() => el.click(), false);
+      await act(() => (mode === 'replace' ? el.fill('') : el.press('End')), false);
+      const chars = [...value];
+      const delay = Math.min(KEY_DELAY_MS, TYPING_MS / chars.length);
+      // One call per key, so that typing stops when the step ends instead of resuming after a dialog.
+      for (const char of chars) await act(() => this.page.keyboard.type(char, { delay }), false);
     });
   }
 
   press(stepId: string, label: string, key: string, planStep?: string | null) {
-    return this.step({ step_id: stepId, label, action: 'press', mode: 'PAGE', plan_step: planStep ?? null }, () =>
-      this.page.keyboard.press(key),
+    return this.step({ step_id: stepId, label, action: 'press', mode: 'PAGE', plan_step: planStep ?? null }, (act) =>
+      act(() => this.page.keyboard.press(key)),
     );
   }
 
   scroll(stepId: string, label: string, screenPoint: Point, dy: number, planStep?: string | null) {
-    return this.step({ step_id: stepId, label, action: 'scroll', mode: 'COORDINATE', plan_step: planStep ?? null }, async () => {
+    return this.step({ step_id: stepId, label, action: 'scroll', mode: 'COORDINATE', plan_step: planStep ?? null }, async (act) => {
       const p = await this.pointAt(stepId, screenPoint);
-      await this.page.mouse.move(p.x, p.y);
-      await this.page.mouse.wheel(0, dy);
+      await act(() => this.page.mouse.move(p.x, p.y), false);
+      await act(() => this.page.mouse.wheel(0, dy));
     });
   }
 
   respondToDialog(stepId: string, label: string, accept: boolean, promptText?: string, planStep?: string | null) {
-    return this.step({ step_id: stepId, label, action: 'dialog', mode: 'PAGE', plan_step: planStep ?? null }, async () => {
-      const dialog = this.session.dialog;
-      if (!dialog) throw new Error('No dialog is open');
-      this.session.dialog = null;
-      if (accept) await dialog.accept(promptText);
-      else await dialog.dismiss();
-    });
+    return this.step(
+      { step_id: stepId, label, action: 'dialog', mode: 'PAGE', plan_step: planStep ?? null },
+      async () => {
+        const dialog = this.session.takeDialog();
+        const answer = () => (accept ? dialog.accept(promptText) : dialog.dismiss());
+        await this.session.guard(answer, { ms: ACTION_MAX_MS }).catch((err) => {
+          if (!(err instanceof DialogOpened)) throw err; // answering one dialog may open the next
+        });
+      },
+      false,
+    );
   }
 
   /** Assertions never move the cursor: hovering could change the state being asserted. */
-  assertVisible(stepId: string, label: string, role: string, name: string, timeoutMs = 5_000, planStep?: string | null) {
+  assertVisible(stepId: string, label: string, role: string, name: string, timeoutMs = ASSERT_TIMEOUT_MS, planStep?: string | null) {
     return this.step({ step_id: stepId, label, action: 'assert', mode: 'ELEMENT', plan_step: planStep ?? null }, async () => {
-      const el = this.page.getByRole(role as AriaRole, { name, exact: true });
-      await this.visible(el, `${role} "${name}"`, timeoutMs);
+      const el = byRole(this.page, role, name);
+      await waitVisible(el, `${role} "${name}"`, timeoutMs);
       await this.target(stepId, el, false);
     });
   }
 
-  assertText(stepId: string, label: string, role: string, name: string, contains: string, timeoutMs = 5_000, planStep?: string | null) {
+  assertText(
+    stepId: string,
+    label: string,
+    role: string,
+    name: string,
+    contains: string,
+    timeoutMs = ASSERT_TIMEOUT_MS,
+    planStep?: string | null,
+  ) {
     return this.step({ step_id: stepId, label, action: 'assert', mode: 'ELEMENT', plan_step: planStep ?? null }, async () => {
-      const el = this.page.getByRole(role as AriaRole, { name, exact: true });
-      await this.visible(el, `${role} "${name}"`, timeoutMs);
+      const el = byRole(this.page, role, name);
+      await waitVisible(el, `${role} "${name}"`, timeoutMs);
       await this.target(stepId, el, false);
-      // biome-ignore lint/performance/useDomNodeTextContent: innerText is the visible text the spec requires
-      const text = await el.innerText();
-      if (!text.includes(contains)) throw new AssertionFailure(`Expected ${role} "${name}" to contain "${contains}"`);
+      await waitText(el, `${role} "${name}"`, contains, timeoutMs);
     });
   }
 
   /** Records a visual assertion judged by the agent from the screenshot it was just given. */
   recordVerdict(stepId: string, label: string, status: Status, reasoning: string, planStep?: string | null) {
-    return this.step({ step_id: stepId, label, action: 'assert', mode: 'AGENT', plan_step: planStep ?? null }, async () => {
-      if (status === 'FAILED') throw new AssertionFailure(reasoning);
-    });
+    return this.step(
+      { step_id: stepId, label, action: 'assert', mode: 'AGENT', plan_step: planStep ?? null },
+      async () => {
+        if (status === 'FAILED') throw new AssertionFailure(reasoning);
+      },
+      false,
+    );
   }
 
-  /** Asserts the current URL matches a regular expression (§15.3 assert_url). */
+  /** Asserts the URL matches a regular expression, waiting for a pending redirect (§15.3 assert_url). */
   assertUrl(stepId: string, label: string, matches: string, planStep?: string | null) {
-    return this.step({ step_id: stepId, label, action: 'assert', mode: 'AGENT', plan_step: planStep ?? null }, async () => {
-      if (!new RegExp(matches).test(this.page.url())) {
-        throw new AssertionFailure(`Expected URL to match ${matches}, got ${this.page.url()}`);
-      }
-    });
+    return this.step(
+      { step_id: stepId, label, action: 'assert', mode: 'AGENT', plan_step: planStep ?? null },
+      async () => {
+        await waitUrl(this.session, matches, ASSERT_TIMEOUT_MS);
+      },
+      false,
+    );
   }
 
   /**
@@ -192,17 +312,17 @@ export class InteractionEngine {
    * waiting for the filechooser event (Playwright intercepts it; no native dialog).
    */
   upload(stepId: string, label: string, ref: string, resolvePaths: () => string[], planStep?: string | null) {
-    return this.step({ step_id: stepId, label, action: 'upload', mode: 'ELEMENT', plan_step: planStep ?? null }, async () => {
+    return this.step({ step_id: stepId, label, action: 'upload', mode: 'ELEMENT', plan_step: planStep ?? null }, async (act) => {
       const absPaths = resolvePaths(); // validation errors land inside the ACTION pair
       const el = this.page.getByRef(ref);
       await this.target(stepId, el, true);
       const isFileInput = await el.evaluate((e) => e instanceof HTMLInputElement && e.type === 'file');
       if (isFileInput) {
-        await el.setInputFiles(absPaths);
+        await act(() => el.setInputFiles(absPaths));
         return;
       }
-      const [chooser] = await Promise.all([this.page.waitForEvent('filechooser', { timeout: 5000 }), el.click()]);
-      await chooser.setFiles(absPaths);
+      const [chooser] = await Promise.all([this.page.waitForEvent('filechooser', { timeout: 5000 }), act(() => el.click(), false)]);
+      await act(() => chooser.setFiles(absPaths));
     });
   }
 

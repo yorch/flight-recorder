@@ -42,8 +42,9 @@ export function Gallery({ runId, report, names }: { runId: string; report: Repor
                   >
                     {/* Eager: the gallery lives in a tab panel that may be hidden; lazy images there never load. */}
                     <img src={shots[at]?.src} alt={p} loading="eager" decoding="async" />
-                    <span className="thumb-index mono">{String(at + 1).padStart(2, '0')}</span>
-                    <span className="thumb-name mono">{baseName(p)}</span>
+                    <span className="thumb-name mono">
+                      <span className="thumb-index">{String(at + 1).padStart(2, '0')}</span> {baseName(p)}
+                    </span>
                   </button>
                 );
               })}

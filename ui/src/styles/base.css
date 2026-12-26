@@ -31,6 +31,11 @@ h1 {
   letter-spacing: -0.01em;
   line-height: 1.25;
 }
+/* Headings take focus after navigation, for screen readers; they are not controls. */
+h1:focus {
+  outline: none;
+  box-shadow: none;
+}
 a {
   color: var(--signal);
   text-decoration: none;
@@ -91,4 +96,24 @@ kbd {
 .hint.warn,
 .warn {
   color: var(--warn);
+}
+
+/* Uppercase mono label: the one style for field names, table heads and readout captions. */
+.rail-label,
+.eyebrow,
+.panel-head h2,
+.sub-head,
+.gauge span,
+.field > label,
+thead th,
+.kpi-label,
+.preflight h2,
+.readout dt,
+.track-head,
+.verdict-stats dt,
+.conclusions h3 {
+  color: var(--fg-3);
+  font: 600 var(--t-2xs) var(--font-mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
 }

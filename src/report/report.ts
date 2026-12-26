@@ -1,4 +1,6 @@
+import type { AssertionRecord } from '../agent/contract.ts';
 import type { Evaluation, Plan } from '../agent/plan.ts';
+import { provesCriterion } from '../agent/verdict.ts';
 import type { TestSpec } from '../config.ts';
 import type { RunStatus, Status } from '../events.ts';
 import type { Chapter } from '../postprocess/chapters.ts';
@@ -6,6 +8,13 @@ import type { Chapter } from '../postprocess/chapters.ts';
 /** The only escaping function: applied to EVERY string interpolated into report.html. */
 export function escapeHtml(s: string): string {
   return s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+}
+
+/** Which recordings the run directory actually holds (§15.6). */
+export interface RecordedFiles {
+  video: boolean;
+  raw_video: boolean;
+  chapters_vtt: boolean;
 }
 
 export interface ReportInput {
@@ -23,11 +32,13 @@ export interface ReportInput {
   planStatus: Record<string, string>;
   stepNotes: Record<string, string>;
   stepDones: { plan_step: string; status: Status }[];
-  assertions: { step_id: string; label: string; criterion: string | null; passed: boolean }[];
+  assertions: AssertionRecord[];
   evaluation: Evaluation | null;
   chapters: Chapter[];
   /** screenshot paths relative to the run dir, grouped by owning plan step (null key = final/other). */
   screenshots: { plan_step: string | null; path: string }[];
+  /** Omitted means all were produced. */
+  files?: RecordedFiles;
 }
 
 interface CriterionReport {
@@ -37,7 +48,7 @@ interface CriterionReport {
   evaluator_status: string;
   evidence: string;
   screenshots: string[];
-  assertions: { step_id: string; label: string; passed: boolean }[];
+  assertions: Omit<AssertionRecord, 'criterion'>[];
 }
 
 /** §15.6 report.json content, built deterministically from run data + evaluator output. */
@@ -58,17 +69,19 @@ export function buildReportJson(i: ReportInput) {
           screenshots: i.screenshots.filter((sh) => sh.plan_step === s.id).map((sh) => sh.path),
         })),
         criteria: i.plan.criteria.map<CriterionReport>((c) => {
-          const ev = i.evaluation?.criteria.find((e) => e.id === c.id);
+          // Any non-MET entry wins, matching the verdict.
+          const judged = i.evaluation?.criteria.filter((e) => e.id === c.id) ?? [];
+          const ev = judged.find((e) => e.status !== 'MET') ?? judged[0];
           const assertions = i.assertions.filter((a) => a.criterion === c.id);
-          const passed = assertions.filter((a) => a.passed);
+          const proven = assertions.some(provesCriterion);
           return {
             id: c.id,
             description: c.description,
-            verified: passed.length > 0 && ev?.status === 'MET',
+            verified: proven && ev?.status === 'MET',
             evaluator_status: ev?.status ?? 'UNCLEAR',
             evidence: ev?.evidence ?? '',
             screenshots: ev?.screenshots ?? [],
-            assertions: assertions.map((a) => ({ step_id: a.step_id, label: a.label, passed: a.passed })),
+            assertions: assertions.map((a) => ({ step_id: a.step_id, label: a.label, passed: a.passed, kind: a.kind })),
           };
         }),
       }
@@ -91,9 +104,9 @@ export function buildReportJson(i: ReportInput) {
     conclusions: i.evaluation?.conclusions ?? '',
     assertions: i.assertions,
     artifacts: {
-      video: 'final.mp4',
-      raw_video: 'raw.mkv',
-      chapters_vtt: 'chapters.vtt',
+      video: (i.files?.video ?? true) ? 'final.mp4' : null,
+      raw_video: (i.files?.raw_video ?? true) ? 'raw.mkv' : null,
+      chapters_vtt: (i.files?.chapters_vtt ?? true) ? 'chapters.vtt' : null,
       screenshots: i.screenshots.map((s) => s.path),
     },
   };
@@ -101,47 +114,84 @@ export function buildReportJson(i: ReportInput) {
 
 type ReportJson = ReturnType<typeof buildReportJson>;
 
+/** An evaluator MET without passing assertion evidence must not read as met. */
+const criterionLabel = (c: CriterionReport): string => {
+  if (c.verified) return 'VERIFIED';
+  return c.evaluator_status === 'MET' ? 'UNVERIFIED (evaluator: MET)' : c.evaluator_status;
+};
+
+const assertionLine = (a: CriterionReport['assertions'][number]): string =>
+  `${a.step_id} ${a.label}: ${a.passed ? 'PASS' : 'FAIL'}${a.kind === 'visual' ? ' (visual, not proof)' : ''}`;
+
+const videoTime = (s: number): string => {
+  const t = Math.round(s * 10);
+  return `${Math.floor(t / 600)}:${((t % 600) / 10).toFixed(1).padStart(4, '0')}`;
+};
+
+const recordings = (r: ReportJson): string[] =>
+  [r.artifacts.video, r.artifacts.raw_video, r.artifacts.chapters_vtt].filter((f) => f !== null);
+
+/** Model and page text inside one Markdown line: no newlines, links, images, HTML or emphasis. */
+const mdText = (s: string): string =>
+  s
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[\\`*_[\]<>|~&]/g, '\\$&');
+
+/** Multi-line text as its own block: line breaks kept, leading block markers neutralised. */
+const mdBlock = (s: string): string =>
+  s
+    .split('\n')
+    .map((l) =>
+      mdText(l)
+        .replace(/^[#+\-=]/, '\\$&')
+        .replace(/^(\d+)([.)])/, '$1\\$2'),
+    )
+    .join('  \n');
+
 /** §15.6 report.md — the human-readable markdown rendering of report.json. */
 export function renderReportMd(r: ReportJson): string {
+  const t = mdText;
+  const files = recordings(r);
   const md: string[] = [
-    `# ${r.title}`,
+    `# ${t(r.title)}`,
     '',
     `**Status:** ${r.status}`,
-    `**Summary:** ${r.summary}`,
-    `**Run:** ${r.run_id} · **Model:** ${r.model} · **Chrome:** ${r.chrome_version}`,
+    `**Summary:** ${t(r.summary)}`,
+    `**Run:** ${t(r.run_id)} · **Model:** ${t(r.model)} · **Chrome:** ${t(r.chrome_version)}`,
     `**Started:** ${r.timing.started_at} · **Ended:** ${r.timing.ended_at} · **Tokens:** ${r.tokens.input} in / ${r.tokens.output} out`,
     '',
     '## Instructions',
     '',
-    r.instructions,
+    mdBlock(r.instructions),
     '',
     '## Video',
     '',
-    '- [final.mp4](final.mp4) · [raw.mkv](raw.mkv) · [chapters.vtt](chapters.vtt)',
+    files.length ? `- ${files.map((f) => `[${f}](${f})`).join(' · ')}` : 'No recording.',
     '',
   ];
   if (r.plan) {
-    md.push(`## Plan: ${r.plan.title}`, '');
+    md.push(`## Plan: ${t(r.plan.title)}`, '');
     for (const s of r.plan.steps) {
       const shots = s.screenshots.length ? ` (${s.screenshots.length} screenshot${s.screenshots.length === 1 ? '' : 's'})` : '';
-      md.push(
-        `- **${s.id}** ${s.intent} — ${s.outcome}${s.notes ? ` — ${s.notes}` : ''}${s.chapter_start !== null ? ` @ ${s.chapter_start}s` : ''}${shots}`,
-      );
+      const at = s.chapter_start !== null ? ` @ ${videoTime(s.chapter_start)}` : '';
+      md.push(`- **${t(s.id)}** ${t(s.intent)} — ${t(s.outcome)}${s.notes ? ` — ${t(s.notes)}` : ''}${at}${shots}`);
     }
     md.push('', '### Criteria', '');
     for (const c of r.plan.criteria) {
-      md.push(`- **${c.id}** ${c.description} — ${c.verified ? 'VERIFIED' : c.evaluator_status}${c.evidence ? ` (${c.evidence})` : ''}`);
+      md.push(`- **${t(c.id)}** ${t(c.description)} — ${criterionLabel(c)}${c.evidence ? ` (${t(c.evidence)})` : ''}`);
+      md.push(...c.assertions.map((a) => `  - ${t(assertionLine(a))}`));
     }
     md.push('');
   }
   if (r.issues.length) {
     md.push('## Issues', '');
-    for (const i of r.issues) md.push(`- **${i.severity}** ${i.title}${i.description ? ` — ${i.description}` : ''}`);
+    for (const i of r.issues) md.push(`- **${i.severity}** ${t(i.title)}${i.description ? ` — ${t(i.description)}` : ''}`);
     md.push('');
   }
-  if (r.conclusions) md.push('## Conclusions', '', r.conclusions, '');
+  if (r.conclusions) md.push('## Conclusions', '', mdBlock(r.conclusions), '');
   if (r.egress) {
-    md.push('## Egress', '', `- allowed: ${r.egress.allowed}`, ...r.egress.denied.map((d) => `- denied: ${d.host} ×${d.count}`), '');
+    md.push('## Egress', '', `- allowed: ${r.egress.allowed}`, ...r.egress.denied.map((d) => `- denied: ${t(d.host)} ×${d.count}`), '');
   }
   if (r.artifacts.screenshots.length) {
     md.push('## Screenshots', '', ...r.artifacts.screenshots.map((s) => `- [${s}](${s})`), '');
@@ -155,7 +205,7 @@ table{border-collapse:collapse;width:100%;margin:1em 0}td,th{border:1px solid #d
 video{width:100%;background:#000}section{margin:1.5em 0}.gallery{display:flex;flex-wrap:wrap;gap:8px}
 .gallery img{max-width:240px;border:1px solid #ddd}.issue-high{border-left:4px solid #b00;padding:.3em .8em}
 .issue-medium{border-left:4px solid #a60;padding:.3em .8em}.issue-low{border-left:4px solid #888;padding:.3em .8em}
-code{background:#f4f4f4;padding:.1em .3em}`;
+code{background:#f4f4f4;padding:.1em .3em}.multiline{white-space:pre-wrap}`;
 
 /** §15.6 report.html — self-contained, no scripts; every interpolated string escaped. */
 export function renderReportHtml(r: ReportJson): string {
@@ -171,25 +221,32 @@ export function renderReportHtml(r: ReportJson): string {
     `<p>Run <code>${e(r.run_id)}</code> · model <code>${e(r.model)}</code> · Chrome ${e(r.chrome_version)}<br>`,
     `Started ${e(r.timing.started_at)} · Ended ${e(r.timing.ended_at)} · Tokens ${r.tokens.input} in / ${r.tokens.output} out</p>`,
     '<section><h2>Instructions</h2>',
-    `<p>${e(r.instructions)}</p></section>`,
+    `<p class="multiline">${e(r.instructions)}</p></section>`,
     '<section><h2>Video</h2>',
-    '<video controls src="final.mp4"><track kind="chapters" src="chapters.vtt" default></video>',
-    `<p><a href="raw.mkv">raw.mkv</a> · <a href="chapters.vtt">chapters.vtt</a></p></section>`,
   ];
+  const { video, raw_video, chapters_vtt } = r.artifacts;
+  if (video) {
+    const track = chapters_vtt ? `<track kind="chapters" src="${chapters_vtt}" default>` : '';
+    html.push(`<video controls src="${video}">${track}</video>`);
+  }
+  const links = [raw_video, chapters_vtt].filter((f) => f !== null).map((f) => `<a href="${f}">${f}</a>`);
+  if (links.length) html.push(`<p>${links.join(' · ')}</p>`);
+  if (!recordings(r).length) html.push('<p>No recording.</p>');
+  html.push('</section>');
   if (r.plan) {
     html.push(
       `<section><h2>Plan: ${e(r.plan.title)}</h2><table><tr><th>Step</th><th>Intent</th><th>Expected</th><th>Outcome</th><th>Notes</th><th>Chapter</th></tr>`,
     );
     for (const s of r.plan.steps) {
       html.push(
-        `<tr><td>${e(s.id)}</td><td>${e(s.intent)}</td><td>${e(s.expected)}</td><td>${e(s.outcome)}</td><td>${e(s.notes ?? '')}</td><td>${s.chapter_start !== null ? e(`${s.chapter_start}s`) : ''}</td></tr>`,
+        `<tr><td>${e(s.id)}</td><td>${e(s.intent)}</td><td>${e(s.expected)}</td><td>${e(s.outcome)}</td><td>${e(s.notes ?? '')}</td><td>${s.chapter_start !== null ? e(videoTime(s.chapter_start)) : ''}</td></tr>`,
       );
     }
     html.push('</table>');
-    html.push('<h3>Criteria</h3><table><tr><th>Id</th><th>Description</th><th>Status</th><th>Evidence</th></tr>');
+    html.push('<h3>Criteria</h3><table><tr><th>Id</th><th>Description</th><th>Status</th><th>Evidence</th><th>Assertions</th></tr>');
     for (const c of r.plan.criteria) {
       html.push(
-        `<tr><td>${e(c.id)}</td><td>${e(c.description)}</td><td>${e(c.verified ? 'VERIFIED' : c.evaluator_status)}</td><td>${e(c.evidence)}</td></tr>`,
+        `<tr><td>${e(c.id)}</td><td>${e(c.description)}</td><td>${e(criterionLabel(c))}</td><td>${e(c.evidence)}</td><td>${c.assertions.map((a) => e(assertionLine(a))).join('<br>')}</td></tr>`,
       );
     }
     html.push('</table></section>');
@@ -203,7 +260,11 @@ export function renderReportHtml(r: ReportJson): string {
     }
     html.push('</section>');
   }
-  if (r.conclusions) html.push('<section><h2>Conclusions</h2>', `<p>${e(r.conclusions)}</p></section>`);
+  if (r.conclusions) html.push('<section><h2>Conclusions</h2>', `<p class="multiline">${e(r.conclusions)}</p></section>`);
+  if (r.egress) {
+    const denied = r.egress.denied.map((d) => `<li>denied: ${e(d.host)} ×${d.count}</li>`).join('');
+    html.push(`<section><h2>Egress</h2><ul><li>allowed: ${r.egress.allowed}</li>${denied}</ul></section>`);
+  }
   if (r.artifacts.screenshots.length) {
     html.push('<section><h2>Screenshots</h2><div class="gallery">');
     for (const s of r.artifacts.screenshots) {

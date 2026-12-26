@@ -1,3 +1,5 @@
+import { abortAfter } from './abort.ts';
+
 export class BudgetExceeded extends Error {}
 
 export type TokenUsage = { input_tokens: number; output_tokens: number };
@@ -5,9 +7,9 @@ export type TokenUsage = { input_tokens: number; output_tokens: number };
 export class Budget {
   private readonly timeoutMs: number;
   private readonly maxTokens: number;
-  private readonly startMs: number;
   private readonly now: () => number;
-  private tokens = 0;
+  private startMs: number;
+  private pausedAt: number | null = null;
   private inTokens = 0;
   private outTokens = 0;
 
@@ -18,20 +20,44 @@ export class Budget {
     this.startMs = this.now();
   }
 
+  /** Stops the wall clock while a human decides on the plan (§6.1). */
+  pause(): void {
+    this.pausedAt ??= this.now();
+  }
+
+  resume(): void {
+    if (this.pausedAt === null) return;
+    this.startMs += this.now() - this.pausedAt;
+    this.pausedAt = null;
+  }
+
+  private get elapsedMs(): number {
+    return (this.pausedAt ?? this.now()) - this.startMs;
+  }
+
+  private timeoutError(): BudgetExceeded {
+    return new BudgetExceeded(`timeout_s exceeded: the run used its ${this.timeoutMs / 1000}s wall-clock budget`);
+  }
+
   check(): void {
-    const elapsed = this.now() - this.startMs;
-    if (elapsed > this.timeoutMs) throw new BudgetExceeded(`timeout_s exceeded: ${Math.round(elapsed)}ms > ${this.timeoutMs}ms`);
-    if (this.tokens > this.maxTokens) throw new BudgetExceeded(`max_model_tokens exceeded: ${this.tokens} > ${this.maxTokens}`);
+    if (this.elapsedMs > this.timeoutMs) throw this.timeoutError();
+    if (this.totalTokens > this.maxTokens) {
+      throw new BudgetExceeded(`max_model_tokens exceeded: ${this.totalTokens} > ${this.maxTokens}`);
+    }
+  }
+
+  /** Aborts with BudgetExceeded when the remaining wall clock runs out, for work check() cannot interrupt. */
+  deadline(): AbortSignal {
+    return abortAfter(this.timeoutMs - this.elapsedMs, () => this.timeoutError());
   }
 
   addTokens(usage: TokenUsage): void {
-    this.tokens += usage.input_tokens + usage.output_tokens;
     this.inTokens += usage.input_tokens;
     this.outTokens += usage.output_tokens;
   }
 
   get totalTokens(): number {
-    return this.tokens;
+    return this.inTokens + this.outTokens;
   }
 
   get usage(): { input: number; output: number } {

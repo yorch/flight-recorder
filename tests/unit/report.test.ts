@@ -30,7 +30,7 @@ const input = {
   planStatus: { p1: 'PASSED' },
   stepNotes: {},
   stepDones: [{ plan_step: 'p1', status: 'PASSED' as const }],
-  assertions: [{ step_id: 's1', label: 'l', criterion: 'c1', passed: true }],
+  assertions: [{ step_id: 's1', label: 'l', criterion: 'c1', passed: true, kind: 'visible' as const }],
   evaluation,
   chapters: [{ id: 's1', title: 'p1 · l', status: 'PASSED' as const, start: 1, end: 2, plan_step: 'p1' }],
   screenshots: [{ plan_step: 'p1', path: 'screenshots/s0001.png' }],

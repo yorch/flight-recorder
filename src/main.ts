@@ -1,75 +1,93 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Page } from 'playwright-core';
-import { errors } from 'playwright-core';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { abortAfter, RunCancelled, raceAbort, watchCancel } from './agent/abort.ts';
 import { Budget, BudgetExceeded } from './agent/budget.ts';
+import type { AssertionRecord, ModelClient } from './agent/contract.ts';
 import { type AgentOutcome, resizePng, runAgent } from './agent/loop.ts';
 import { createModel } from './agent/model.ts';
 import type { Evaluation, Plan } from './agent/plan.ts';
 import { parsePlan } from './agent/plan.ts';
-import { runEvaluator, runPlanner } from './agent/planner.ts';
-import { computePlanVerdict, computeVerdict, exitCode, exitCode15 } from './agent/verdict.ts';
-import { type Expectation, isAllowedOrigin, loadConfig, loadTestSpec } from './config.ts';
+import { assertionLogText, evaluatorShots, runEvaluator, runPlanner, stepLogText } from './agent/planner.ts';
+import { computePlanVerdict, computeVerdict, exitCode } from './agent/verdict.ts';
+import { isAllowedOrigin, loadConfig, loadTestSpec } from './config.ts';
 import { Cursor } from './cursor.ts';
 import { summarizeAccessLog } from './egress.ts';
 import type { RunStatus, Status } from './events.ts';
 import { EventLog } from './events.ts';
-import { InteractionEngine } from './interaction.ts';
+import { checkExpectation, InteractionEngine } from './interaction.ts';
 import { NetworkLog } from './network.ts';
 import type { Chapter } from './postprocess/chapters.ts';
-import { runPostprocess } from './postprocess/render.ts';
+import { runPostprocess, setChaptersVerdict } from './postprocess/render.ts';
 import { ScreenRecorder } from './recorder.ts';
 import { buildReportJson, renderReportHtml, renderReportMd } from './report/report.ts';
-import { loadSecrets, redact } from './secrets.ts';
+import { loadSecrets, redact, redactDeep } from './secrets.ts';
 import { Session } from './session.ts';
 
 const CONTROL_DIR = process.env.CONTROL_DIR ?? '/control';
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const PROXY_LOG = '/proxy-logs/access.log';
+/** Evaluation has its own allowance: a run that used up timeout_s still gets its report. */
+const EVALUATOR_TIMEOUT_MS = 300_000;
+const POSTPROCESS_TIMEOUT_MS = 1_800_000;
+/** A cancelled run keeps the video of what it did until then. */
+const RENDER_CANCELLED_RUNS = true;
 
-async function evalExpectations(page: Page, expects: Expectation[]): Promise<boolean[]> {
-  const out: boolean[] = [];
-  for (const e of expects) {
-    try {
-      if (e.kind === 'url') out.push(new RegExp(e.matches).test(page.url()));
-      else if (e.kind === 'visible') {
-        const el = page.getByRole(e.role as Parameters<Page['getByRole']>[0], { name: e.name, exact: true });
-        await el.waitFor({ state: 'visible', timeout: 5_000 }).catch((err) => {
-          if (!(err instanceof errors.TimeoutError)) throw err;
-        });
-        out.push(await el.isVisible());
-      } else {
-        const el = page.getByRole(e.role as Parameters<Page['getByRole']>[0], { name: e.name, exact: true });
-        await el.waitFor({ state: 'visible', timeout: 5_000 }).catch((err) => {
-          if (!(err instanceof errors.TimeoutError)) throw err;
-        });
-        // biome-ignore lint/performance/useDomNodeTextContent: innerText is the visible text the spec requires
-        out.push((await el.isVisible().catch(() => false)) && (await el.innerText().catch(() => '')).includes(e.contains));
-      }
-    } catch (err) {
-      if (err instanceof errors.TimeoutError) out.push(false);
-      else out.push(false);
-    }
-  }
-  return out;
+const message = (err: unknown) => redact(err instanceof Error ? err.message : String(err));
+const json = (v: unknown) => `${JSON.stringify(v, null, 2)}\n`;
+
+/** Readers poll these files, so they must never see a partial one. */
+function writeAtomic(file: string, text: string): void {
+  fs.writeFileSync(`${file}.tmp`, text);
+  fs.renameSync(`${file}.tmp`, file);
 }
 
-/** Compact action log for the evaluator: step id, label, plan step, result, error (§15.4). */
-function stepLogText(
-  events: { type: string; step_id?: string; label?: string; plan_step?: string | null; status?: string; error?: string }[],
-): string {
-  const ends = new Map<string, { status?: string; error?: string }>();
-  const lines: string[] = [];
-  for (const e of events) {
-    if (e.type === 'ACTION_END' && e.step_id) ends.set(e.step_id, { status: e.status, error: e.error });
-    if (e.type === 'ACTION_START' && e.step_id) lines.push(`${e.step_id} ${e.plan_step ?? '-'} "${e.label}"`);
+function readJson<T>(file: string): T | null {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8')) as T;
+  } catch {
+    return null; // not produced by this run
   }
-  return lines
-    .map((l) => {
-      const id = l.split(' ')[0];
-      const end = ends.get(id);
-      return `${l} -> ${end?.status ?? 'open'}${end?.error ? ` (${end.error})` : ''}`;
-    })
-    .join('\n');
+}
+
+/** §15.2 approval gate: the plan to execute, or why there is none. Rejects with RunCancelled on a cancel. */
+async function awaitApproval(plan: Plan, timeoutMs: number, signal: AbortSignal): Promise<{ plan: Plan } | { cancelled: string }> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const approval = JSON.parse(fs.readFileSync(path.join(CONTROL_DIR, 'approval.json'), 'utf8')) as {
+        decision?: string;
+        plan?: unknown;
+      };
+      if (approval.decision === 'approve') return { plan: approval.plan ? parsePlan(approval.plan) : plan }; // validated again
+      if (approval.decision === 'reject') return { cancelled: 'Plan rejected' };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
+    }
+    await raceAbort(sleep(1000), signal);
+  }
+  return { cancelled: 'Plan approval timed out' };
+}
+
+/**
+ * Copies the proxy log (§6.6). Squid logs a tunnel when it closes, so after model calls this waits
+ * for the :3129 line (20 s at most) and for the file to settle; a cancelled run takes what is there.
+ */
+async function collectEgress(runDir: string, waitForModelLine: boolean, cancelled: AbortSignal) {
+  let prev = -1;
+  for (let i = 0; i < 25 && !cancelled.aborted; i++) {
+    const log = fs.existsSync(PROXY_LOG) ? fs.readFileSync(PROXY_LOG, 'utf8') : null;
+    const waiting = waitForModelLine && !log?.includes(':3129') && i < 20;
+    if (!waiting && i > 1 && (log?.length ?? -1) === prev) break;
+    prev = log?.length ?? -1;
+    await sleep(1000);
+  }
+  if (!fs.existsSync(PROXY_LOG)) {
+    fs.appendFileSync(path.join(runDir, 'logs', 'harness.log'), `WARN: ${PROXY_LOG} missing; egress summary unavailable\n`);
+    return null;
+  }
+  const access = fs.readFileSync(PROXY_LOG, 'utf8');
+  fs.writeFileSync(path.join(runDir, 'logs', 'proxy-access.log'), redact(access));
+  return summarizeAccessLog(access);
 }
 
 async function main(): Promise<number> {
@@ -77,386 +95,301 @@ async function main(): Promise<number> {
   const spec = loadTestSpec(cfg.testFile);
   const runDir = path.join(cfg.artifactRoot, cfg.runId);
   fs.mkdirSync(runDir, { recursive: false }); // fails if it exists
-  fs.mkdirSync(path.join(runDir, 'logs'), { recursive: true });
-  if (spec.secrets) loadSecrets(Object.keys(spec.secrets));
+  fs.mkdirSync(path.join(runDir, 'logs'));
+  fs.mkdirSync(path.join(runDir, 'screenshots'));
   const assetsDir = path.join(path.dirname(cfg.testFile), 'assets');
-  const controlDir = CONTROL_DIR;
-  const cancelled = () => {
-    try {
-      return fs.existsSync(path.join(controlDir, 'cancel'));
-    } catch {
-      return false;
-    }
-  };
+  const inRun = (...p: string[]) => path.join(runDir, ...p);
 
-  const writeStatus = (phase: string, planStep: string | null = null, stepId: string | null = null) => {
-    const p = path.join(runDir, 'status.json');
-    const tmp = `${p}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ phase, plan_step: planStep, step_id: stepId, updated_at: new Date().toISOString() }));
-    fs.renameSync(tmp, p);
-  };
+  const writeStatus = (phase: string) =>
+    writeAtomic(inRun('status.json'), JSON.stringify({ phase, plan_step: null, step_id: null, updated_at: new Date().toISOString() }));
+
+  // Cancelling interrupts whatever is in flight. SIGTERM means the container is about to be killed
+  // (compose down), so it also cuts post-processing short to leave time for run.json.
+  const cancel = new AbortController();
+  const terminated = new AbortController();
+  const stopWatching = watchCancel(cancel, () => fs.existsSync(path.join(CONTROL_DIR, 'cancel')));
+  for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+    process.on(sig, () => {
+      cancel.abort(new RunCancelled());
+      terminated.abort(new RunCancelled('Run cancelled during post-processing'));
+    });
+  }
 
   const startedAt = new Date().toISOString();
-  const log = new EventLog(path.join(runDir, 'events.jsonl'));
-  const network = new NetworkLog(path.join(runDir, 'network.jsonl'));
+  const log = new EventLog(inRun('events.jsonl'));
+  const network = new NetworkLog(inRun('network.jsonl'));
   const recorder = new ScreenRecorder({ display: cfg.display, width: cfg.screen.width, height: cfg.screen.height, fps: 30 });
   const budget = new Budget({ timeout_s: spec.timeout_s, max_model_tokens: spec.max_model_tokens });
 
-  let status: RunStatus = 'FAILED';
+  let status = 'FAILED' as RunStatus; // assigned in closures, which narrowing does not see
   let summary = '';
   let harnessError = false;
   let chromeVersion = 'unknown';
-  let tokens = { input_tokens: 0, output_tokens: 0 };
   let outcome: AgentOutcome = { claimed: 'FAILED', summary: 'not run' };
-  let budgetExceeded = false;
   let session: Session | null = null;
   let plan: Plan | null = null;
   const planStatus: Record<string, string> = {};
   const stepNotes: Record<string, string> = {};
-  const assertions: { step_id: string; label: string; criterion: string | null; passed: boolean }[] = [];
-  const stepDones: { plan_step: string; status: Status; notes?: string }[] = [];
+  const assertions: AssertionRecord[] = [];
+  const stepDones: { plan_step: string; status: Status }[] = [];
   const stepShots = new Map<string, string>();
   let evaluation: Evaluation | null = null;
   let expectResults: boolean[] | null = null;
-  const model = createModel(cfg);
+
+  const warn = (what: string, err: unknown) => fs.appendFileSync(inRun('logs', 'harness.log'), `WARN: ${what}: ${message(err)}\n`);
+
+  /** Ends the run with the status an interruption or error stands for. */
+  const fail = (what: string, err: unknown) => {
+    if (err instanceof RunCancelled) {
+      if (status !== 'CANCELLED') summary = err.message;
+      status = 'CANCELLED';
+      harnessError = false; // exit 4, whatever failed before (§6.6)
+      return;
+    }
+    if (status === 'CANCELLED') return warn(what, err); // trouble while wrapping up does not change what the user asked for
+    status = 'FAILED';
+    if (err instanceof BudgetExceeded) {
+      summary = err.message;
+      return;
+    }
+    harnessError = true;
+    summary = `${what}: ${message(err)}`;
+  };
+
+  /** Browser phase: record, run the agent, check expectations, evaluate, compute the verdict. */
+  const execute = async (model: ModelClient): Promise<void> => {
+    writeStatus('running');
+    const running = AbortSignal.any([cancel.signal, budget.deadline()]);
+    const isAllowed = (u: string) => isAllowedOrigin(u, spec);
+    session = await raceAbort(Session.connect(cfg.cdpUrl, cfg.screen, spec.allowed_origins, isAllowed, network), running);
+    chromeVersion = session.browser.version();
+    log.emit({ type: 'RUN_START', run_id: cfg.runId, test: spec.name, screen: cfg.screen, chrome_version: chromeVersion, model: model.id });
+    const videoStartMs = await raceAbort(recorder.start(inRun('raw.mkv'), inRun('logs', 'ffmpeg-record.log')), running);
+    log.emit({ type: 'RECORDING_START', file: 'raw.mkv', video_start_ms: videoStartMs });
+
+    const cursor = new Cursor(cfg.screen);
+    const engine = new InteractionEngine({ session, cursor, log, screen: cfg.screen, isAllowedUrl: isAllowed, signal: running });
+    try {
+      await engine.navigate('s0000', `Open ${spec.name}`, spec.start_url);
+      outcome = await runAgent({
+        engine,
+        session,
+        log,
+        model,
+        spec,
+        budget,
+        screen: cfg.screen,
+        runDir,
+        plan: plan ?? undefined,
+        planStatus,
+        stepNotes,
+        assetsDir: fs.existsSync(assetsDir) ? assetsDir : undefined,
+        signal: running,
+        assertions,
+        stepDones,
+        stepShots,
+      });
+    } catch (err) {
+      if (!(err instanceof BudgetExceeded)) throw err;
+      outcome = { claimed: 'FAILED', summary: err.message, budgetExceeded: true };
+    }
+    if (outcome.cancelled) throw new RunCancelled(outcome.summary);
+    const failIfCompromised = () => {
+      if (session?.violation) throw new Error(session.violation);
+      if (recorder.failure) throw new Error(`Recording failed: ${recorder.failure}`);
+    };
+    failIfCompromised();
+
+    const budgetExceeded = outcome.budgetExceeded ?? false;
+    if (spec.expect && !budgetExceeded) {
+      const results: boolean[] = [];
+      for (const e of spec.expect) results.push(await checkExpectation(session, e, { signal: cancel.signal }));
+      expectResults = results;
+    }
+    try {
+      const { page } = session;
+      const shot = await session.guard(() => page.screenshot(), { ms: 10_000, signal: cancel.signal });
+      const size = model.imageSize(cfg.screen);
+      const same = size.width === cfg.screen.width && size.height === cfg.screen.height;
+      fs.writeFileSync(inRun('screenshots', 'final.png'), same ? shot : await resizePng(shot, size));
+    } catch (err) {
+      cancel.signal.throwIfAborted();
+      warn('no final screenshot', err); // an open dialog or a hung page: the run can do without it
+    }
+    if (plan) {
+      writeStatus('evaluating');
+      const shots = evaluatorShots(assertions, stepShots, 7);
+      if (fs.existsSync(inRun('screenshots', 'final.png'))) shots.push('screenshots/final.png');
+      const timeout = abortAfter(EVALUATOR_TIMEOUT_MS, () => new Error(`no answer within ${EVALUATOR_TIMEOUT_MS / 1000}s`));
+      const signal = AbortSignal.any([cancel.signal, timeout]);
+      try {
+        const inputs = {
+          spec,
+          plan,
+          stepLog: stepLogText(log.events),
+          assertions: assertionLogText(assertions),
+          summary: outcome.summary,
+          screenshots: shots.map((p) => ({ name: path.basename(p), png: fs.readFileSync(inRun(p)) })),
+        };
+        evaluation = redactDeep(await raceAbort(runEvaluator(model, inputs, { signal, budget }), signal));
+      } catch (err) {
+        if (err instanceof RunCancelled) throw err;
+        throw new Error(`Evaluator error: ${message(err)}`);
+      }
+      fs.writeFileSync(inRun('evaluation.json'), json(evaluation));
+    }
+    // A late redirect or a cancel during the checks above still counts.
+    failIfCompromised();
+    cancel.signal.throwIfAborted();
+
+    // Verdict (§6.4 / §15.5) — computed before RUN_END so the event carries the real status.
+    const { claimed } = outcome;
+    status =
+      plan && evaluation
+        ? computePlanVerdict({ claimed, harnessError, budgetExceeded, assertions, stepDones, plan, evaluation, expectResults })
+        : computeVerdict({ claimed, harnessError, budgetExceeded, assertionFailed: outcome.assertionFailed ?? false, expectResults });
+    summary = outcome.summary;
+  };
 
   writeStatus('planning');
   try {
+    if (spec.secrets) loadSecrets(Object.keys(spec.secrets));
+    const model = createModel(cfg);
     // §15.2: the planner runs before the browser connects; no page content is involved.
+    const planning = AbortSignal.any([cancel.signal, budget.deadline()]);
     try {
-      plan = await runPlanner(model, spec);
+      plan = await raceAbort(runPlanner(model, spec, { signal: planning, budget }), planning);
     } catch (err) {
-      throw new Error(`Planner error: ${err instanceof Error ? err.message : String(err)}`);
+      if (err instanceof RunCancelled || err instanceof BudgetExceeded) throw err;
+      throw new Error(`Planner error: ${message(err)}`);
     }
+    let refused: string | null = null;
     if (plan) {
+      fs.writeFileSync(inRun('plan.json'), json(plan));
+      if (spec.review_plan) {
+        writeStatus('awaiting_approval');
+        budget.pause(); // the reviewer's time is not the run's (§6.1)
+        const decision = await awaitApproval(plan, (spec.approval_timeout_s ?? 1800) * 1000, cancel.signal);
+        budget.resume();
+        if ('plan' in decision) {
+          plan = decision.plan;
+          fs.writeFileSync(inRun('plan.json'), json(plan));
+        } else refused = decision.cancelled;
+      }
       for (const s of plan.steps) planStatus[s.id] = 'open';
-      fs.writeFileSync(path.join(runDir, 'plan.json'), `${JSON.stringify(plan, null, 2)}\n`);
     }
-
-    // §15.2 approval gate.
-    if (spec.review_plan && plan) {
-      writeStatus('awaiting_approval');
-      const timeoutMs = (spec.approval_timeout_s ?? 1800) * 1000;
-      const deadline = Date.now() + timeoutMs;
-      const approvalFile = path.join(controlDir, 'approval.json');
-      let decided = false;
-      while (Date.now() < deadline) {
-        try {
-          const approval = JSON.parse(fs.readFileSync(approvalFile, 'utf8')) as { decision?: string; plan?: unknown };
-          if (approval.decision === 'approve') {
-            if (approval.plan) {
-              plan = parsePlan(approval.plan); // validated again (§15.2)
-              for (const s of plan.steps) if (!(s.id in planStatus)) planStatus[s.id] = 'open';
-              fs.writeFileSync(path.join(runDir, 'plan.json'), `${JSON.stringify(plan, null, 2)}\n`);
-            }
-            decided = true;
-            break;
-          }
-          if (approval.decision === 'reject') {
-            status = 'CANCELLED';
-            summary = 'Plan rejected';
-            decided = true;
-            break;
-          }
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
-        }
-        if (cancelled()) {
-          status = 'CANCELLED';
-          summary = 'Run cancelled while awaiting approval';
-          decided = true;
-          break;
-        }
-        await sleep(1000);
-      }
-      if (!decided) {
-        status = 'CANCELLED';
-        summary = 'Plan approval timed out';
-      }
-    }
-
-    if (status !== 'CANCELLED') {
-      writeStatus('running');
-      try {
-        session = await Session.connect(cfg.cdpUrl, cfg.screen, spec.allowed_origins, (u) => isAllowedOrigin(u, spec), network);
-        chromeVersion = session.browser.version();
-        log.emit({
-          type: 'RUN_START',
-          run_id: cfg.runId,
-          test: spec.name,
-          screen: cfg.screen,
-          chrome_version: chromeVersion,
-          model: model.id,
-        });
-
-        const videoStartMs = await recorder.start(path.join(runDir, 'raw.mkv'), path.join(runDir, 'logs', 'ffmpeg-record.log'));
-        log.emit({ type: 'RECORDING_START', file: 'raw.mkv', video_start_ms: videoStartMs });
-
-        const cursor = new Cursor(cfg.screen);
-        const engine = new InteractionEngine({ session, cursor, log, screen: cfg.screen, isAllowedUrl: (u) => isAllowedOrigin(u, spec) });
-
-        try {
-          await engine.navigate('s0000', `Open ${spec.name}`, spec.start_url);
-          outcome = await runAgent({
-            engine,
-            session,
-            log,
-            model,
-            spec,
-            budget,
-            screen: cfg.screen,
-            runDir,
-            plan: plan ?? undefined,
-            planStatus,
-            assetsDir: fs.existsSync(assetsDir) ? assetsDir : undefined,
-            cancelled,
-            assertions,
-            stepDones,
-            stepShots,
-          });
-        } catch (err) {
-          if (err instanceof BudgetExceeded) {
-            budgetExceeded = true;
-            outcome = { claimed: 'FAILED', summary: err.message };
-          } else {
-            outcome = { claimed: 'FAILED', summary: `Harness error: ${redact(err instanceof Error ? err.message : String(err))}` };
-            harnessError = true;
-          }
-        }
-        tokens = { input_tokens: budget.usage.input, output_tokens: budget.usage.output };
-        if (outcome.cancelled) {
-          status = 'CANCELLED';
-          summary = outcome.summary;
-        }
-        if (session.violation && !harnessError) {
-          outcome = { claimed: 'FAILED', summary: session.violation };
-          harnessError = true;
-        }
-
-        // Expectations + final screenshot + evaluator + verdict, all while the log is still open.
-        if (session && spec.expect && status !== 'CANCELLED' && !harnessError) {
-          expectResults = await evalExpectations(session.page, spec.expect).catch(() => [false]);
-        }
-        if (session && status !== 'CANCELLED' && !harnessError) {
-          try {
-            const shot = await session.page.screenshot();
-            const imageSize = model.imageSize(cfg.screen);
-            const png =
-              imageSize.width === cfg.screen.width && imageSize.height === cfg.screen.height ? shot : await resizePng(shot, imageSize);
-            fs.mkdirSync(path.join(runDir, 'screenshots'), { recursive: true });
-            fs.writeFileSync(path.join(runDir, 'screenshots', 'final.png'), png);
-          } catch {
-            /* best effort */
-          }
-        }
-        if (plan && status !== 'CANCELLED' && !harnessError) {
-          try {
-            writeStatus('evaluating');
-            const evalShots: { name: string; png: Buffer }[] = [];
-            for (const st of plan.steps) {
-              const sp = stepShots.get(st.id);
-              if (sp && evalShots.length < 7) evalShots.push({ name: path.basename(sp), png: fs.readFileSync(path.join(runDir, sp)) });
-            }
-            if (fs.existsSync(path.join(runDir, 'screenshots', 'final.png')) && evalShots.length < 8) {
-              evalShots.push({ name: 'final.png', png: fs.readFileSync(path.join(runDir, 'screenshots', 'final.png')) });
-            }
-            const assertionText = assertions
-              .map((a) => `${a.step_id} "${a.label}" criterion=${a.criterion ?? 'null'} -> ${a.passed ? 'PASSED' : 'FAILED'}`)
-              .join('\n');
-            evaluation = await runEvaluator(model, {
-              spec,
-              plan,
-              stepLog: redact(stepLogText(log.events)),
-              assertions: redact(assertionText),
-              summary: redact(outcome.summary),
-              screenshots: evalShots,
-            });
-            fs.writeFileSync(path.join(runDir, 'evaluation.json'), `${JSON.stringify(evaluation, null, 2)}\n`);
-          } catch (err) {
-            harnessError = true;
-            status = 'FAILED';
-            summary = `Evaluator error: ${redact(err instanceof Error ? err.message : String(err))}`;
-          }
-        }
-
-        // Verdict (§6.4 / §15.5) — computed before RUN_END so the event carries the real status.
-        if (!harnessError && status !== 'CANCELLED') {
-          if (plan && evaluation) {
-            status = computePlanVerdict({
-              claimed: outcome.claimed,
-              harnessError,
-              budgetExceeded,
-              assertions,
-              stepDones,
-              plan,
-              evaluation,
-              expectResults,
-            });
-          } else {
-            status = computeVerdict({
-              claimed: outcome.claimed,
-              assertionFailed: outcome.assertionFailed ?? false,
-              expectResults: spec.expect ? (expectResults ?? [false]) : null,
-              harnessError,
-              budgetExceeded,
-            });
-          }
-          summary = outcome.summary;
-        } else if (!summary && outcome.summary) {
-          summary = outcome.summary; // a harness error inside the agent loop must still reach run.json
-        }
-      } catch (err) {
-        harnessError = true;
-        status = 'FAILED';
-        summary = `Harness error: ${redact(err instanceof Error ? err.message : String(err))}`;
-      }
-    }
+    if (refused) fail('', new RunCancelled(refused));
+    else await execute(model);
   } catch (err) {
-    harnessError = true;
-    status = 'FAILED';
-    summary = `Harness error: ${redact(err instanceof Error ? err.message : String(err))}`;
-  } finally {
-    try {
-      log.emit({ type: 'RUN_END', status, summary: redact(summary || 'not run') });
-      await recorder.stop();
-      log.emit({ type: 'RECORDING_STOP' });
-    } finally {
-      await network.close();
-      await log.close();
-    }
+    fail('Harness error', err);
   }
 
-  const screenshotsList: { plan_step: string | null; path: string }[] = [];
-
-  // Egress summary + proxy log copy (§6.6).
-  let egress: { allowed: number; denied: { host: string; count: number }[] } | null = null;
   try {
-    const wantAgent = !cfg.agentModel.startsWith('stub/');
-    let prev = -1;
-    for (let i = 0; i < 25; i++) {
-      let size = -1;
-      let hasAgentLine = false;
-      try {
-        size = fs.statSync('/proxy-logs/access.log').size;
-        hasAgentLine = fs.readFileSync('/proxy-logs/access.log', 'utf8').includes(':3129');
-      } catch {
-        /* handled below */
-      }
-      if (wantAgent && !hasAgentLine && i < 20) {
-        prev = size;
-        await new Promise((r) => setTimeout(r, 1000));
-        continue;
-      }
-      if (size === prev && i > 1) break;
-      prev = size;
-      await new Promise((r) => setTimeout(r, 1000));
-    }
-    const access = fs.readFileSync('/proxy-logs/access.log', 'utf8');
-    fs.writeFileSync(path.join(runDir, 'logs', 'proxy-access.log'), access);
-    egress = summarizeAccessLog(access);
+    summary ||= 'No summary was given.';
+    log.emit({ type: 'RUN_END', status, summary });
+    await recorder.stop();
+    log.emit({ type: 'RECORDING_STOP' });
+    await raceAbort(
+      network.close(),
+      abortAfter(5_000, () => new Error('it did not close')),
+    ).catch((err) => warn('network log', err)); // evidence only, never a reason to fail the run
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') {
-      fs.appendFileSync(path.join(runDir, 'logs', 'harness.log'), 'WARN: /proxy-logs/access.log missing; egress summary unavailable\n');
-    } else {
-      harnessError = true;
-      status = 'FAILED';
-      summary = `Harness error: could not read proxy access log: ${redact(String(err))}`;
-    }
+    fail('Harness error', err);
+  } finally {
+    await log.close();
   }
 
-  // Post-processing, then the evaluator (§15.4) for runs with a plan.
-  if (fs.existsSync(path.join(runDir, 'raw.mkv'))) {
+  let egress: Awaited<ReturnType<typeof collectEgress>> = null;
+  try {
+    egress = await collectEgress(runDir, cfg.provider !== 'stub' && budget.totalTokens > 0, cancel.signal);
+  } catch (err) {
+    fail('Harness error: could not read proxy access log', err);
+  }
+
+  let rendered = false;
+  if (fs.existsSync(inRun('raw.mkv')) && (RENDER_CANCELLED_RUNS || status !== 'CANCELLED')) {
     try {
       writeStatus('postprocessing');
-      await runPostprocess(runDir);
+      const timeout = abortAfter(POSTPROCESS_TIMEOUT_MS, () => new Error('timed out'));
+      await raceAbort(runPostprocess(runDir), AbortSignal.any([terminated.signal, timeout]));
+      rendered = true;
     } catch (err) {
-      harnessError = true;
-      status = 'FAILED';
-      summary = `Post-processing error: ${redact(err instanceof Error ? err.message : String(err))}`;
+      fail('Post-processing error', err);
+      fs.rmSync(inRun('final.mp4'), { force: true }); // incomplete
     }
   }
+  stopWatching();
 
-  // Report files (§15.6) — written for every run, plan or not.
   const endedAt = new Date().toISOString();
-  const code = plan ? exitCode15(status, harnessError) : exitCode(status as Exclude<RunStatus, 'CANCELLED'>, harnessError);
-  const durations = { raw_s: null as number | null, final_s: null as number | null };
+  const tokens = budget.usage;
+  const screenshots = (plan?.steps ?? []).flatMap((s) => {
+    const p = stepShots.get(s.id);
+    return p ? [{ plan_step: s.id as string | null, path: p }] : [];
+  });
+  if (fs.existsSync(inRun('screenshots', 'final.png'))) screenshots.push({ plan_step: null, path: 'screenshots/final.png' });
+
+  // §15.6 report files for every run, before run.json: its appearance tells readers all is there.
   try {
-    const tm = JSON.parse(fs.readFileSync(path.join(runDir, 'timemap.json'), 'utf8')) as {
-      duration_raw_s?: number;
-      duration_out_s?: number;
-    };
-    durations.raw_s = tm.duration_raw_s ?? null;
-    durations.final_s = tm.duration_out_s ?? null;
-  } catch {
-    /* no timemap */
-  }
-  fs.writeFileSync(
-    path.join(runDir, 'run.json'),
-    `${JSON.stringify(
-      {
+    const report = redactDeep(
+      buildReportJson({
         run_id: cfg.runId,
-        test: spec.name,
         status,
-        summary: redact(summary),
-        exit_code: code,
+        summary,
+        model: cfg.agentModel,
+        chrome_version: chromeVersion,
         started_at: startedAt,
         ended_at: endedAt,
-        chrome_version: chromeVersion,
-        playwright_version: (await import('playwright-core/package.json', { with: { type: 'json' } })).default.version,
-        model: cfg.agentModel,
-        steps: outcome.steps ?? 0,
-        tokens: { input: tokens.input_tokens, output: tokens.output_tokens },
+        tokens,
         egress,
-        durations,
-      },
-      null,
-      2,
-    )}\n`,
-  );
+        spec,
+        plan,
+        planStatus,
+        stepNotes,
+        stepDones,
+        assertions,
+        evaluation,
+        chapters: readJson<{ chapters: Chapter[] }>(inRun('chapters.json'))?.chapters ?? [],
+        screenshots,
+        files: { video: rendered, raw_video: fs.existsSync(inRun('raw.mkv')), chapters_vtt: fs.existsSync(inRun('chapters.vtt')) },
+      }),
+    );
+    const files = { 'report.md': renderReportMd(report), 'report.html': renderReportHtml(report), 'report.json': json(report) };
+    for (const [name, text] of Object.entries(files)) fs.writeFileSync(inRun(name), text);
+  } catch (err) {
+    fail('Report error', err);
+  }
 
-  let chapters: Chapter[] = [];
-  try {
-    chapters = (JSON.parse(fs.readFileSync(path.join(runDir, 'chapters.json'), 'utf8')) as { chapters: Chapter[] }).chapters;
-  } catch {
-    /* no postprocess output */
-  }
-  for (const s of plan?.steps ?? []) {
-    const p = stepShots.get(s.id);
-    if (p) screenshotsList.push({ plan_step: s.id, path: p });
-  }
-  if (fs.existsSync(path.join(runDir, 'screenshots', 'final.png')))
-    screenshotsList.push({ plan_step: null, path: 'screenshots/final.png' });
-  const report = buildReportJson({
+  const code = exitCode(status, harnessError);
+  const timemap = readJson<{ duration_raw_s?: number; duration_out_s?: number }>(inRun('timemap.json'));
+  const run = {
     run_id: cfg.runId,
+    test: spec.name,
     status,
-    summary: redact(summary),
-    model: cfg.agentModel,
-    chrome_version: chromeVersion,
+    summary,
+    exit_code: code,
     started_at: startedAt,
     ended_at: endedAt,
-    tokens: { input: tokens.input_tokens, output: tokens.output_tokens },
+    chrome_version: chromeVersion,
+    playwright_version: (await import('playwright-core/package.json', { with: { type: 'json' } })).default.version,
+    model: cfg.agentModel,
+    steps: outcome.steps ?? 0,
+    tokens,
     egress,
-    spec,
-    plan,
-    planStatus,
-    stepNotes,
-    stepDones,
-    assertions,
-    evaluation,
-    chapters,
-    screenshots: screenshotsList,
-  });
-  fs.writeFileSync(path.join(runDir, 'report.json'), `${JSON.stringify(report, null, 2)}\n`);
-  fs.writeFileSync(path.join(runDir, 'report.md'), renderReportMd(report));
-  fs.writeFileSync(path.join(runDir, 'report.html'), renderReportHtml(report));
+    durations: { raw_s: timemap?.duration_raw_s ?? null, final_s: timemap?.duration_out_s ?? null },
+  };
+  try {
+    setChaptersVerdict(runDir, status, redact(summary)); // something may have failed since RUN_END
+  } catch (err) {
+    warn('chapters.json', err);
+  }
   writeStatus('done');
+  writeAtomic(inRun('run.json'), json(redactDeep(run)));
   return code;
 }
 
 main()
   .then((code) => process.exit(code))
   .catch((err) => {
-    console.error(err);
+    console.error(redact(err instanceof Error ? (err.stack ?? err.message) : String(err)));
     process.exit(2);
   });

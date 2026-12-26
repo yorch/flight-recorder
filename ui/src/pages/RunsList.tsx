@@ -1,13 +1,17 @@
 import { type Column, DataTable } from '../components/DataTable.tsx';
 import { Banner } from '../components/Panel.tsx';
 import { StatusBadge } from '../components/StatusBadge.tsx';
+import { Time } from '../components/Time.tsx';
 import type { RunRow } from '../lib/api.ts';
+import { usePageTitle } from '../lib/hooks.ts';
 import { refreshRuns, useRuns } from '../lib/runsStore.ts';
-import { badgeOf, durationMs, fmtCount, fmtDateTime, fmtDuration, matchesStatus, statusLabel, toneOf } from '../lib/status.ts';
+import { badgeOf, durationMs, fmtClock, fmtCount, fmtDuration, isTerminalRow, matchesStatus, statusLabel, toneOf } from '../lib/status.ts';
 import { emptyState, type TableState } from '../lib/table.ts';
 import { useTableState } from '../lib/useTableState.ts';
 
 const created = (r: RunRow) => r.started_at ?? r.submitted_at;
+/** Ended without a recorded end time (crash, cancelled in the queue): the clock must not keep counting. */
+const endUnknown = (r: RunRow) => isTerminalRow(r) && !r.ended_at;
 const tsOf = (iso: string | null) => (iso ? Date.parse(iso) : null);
 
 export const RUN_COLUMNS: Column<RunRow>[] = [
@@ -44,15 +48,15 @@ export const RUN_COLUMNS: Column<RunRow>[] = [
     value: (r) => tsOf(created(r)),
     className: 'mono nowrap',
     searchable: false,
-    render: (r) => fmtDateTime(created(r)),
+    render: (r) => <Time iso={created(r)} />,
   },
   {
     key: 'duration',
     label: 'Duration',
-    value: (r) => durationMs(created(r), r.ended_at),
+    value: (r) => (endUnknown(r) ? null : durationMs(created(r), r.ended_at)),
     className: 'mono num',
     searchable: false,
-    render: (r) => fmtDuration(created(r), r.ended_at),
+    render: (r) => (endUnknown(r) ? '—' : fmtDuration(created(r), r.ended_at)),
   },
   { key: 'steps', label: 'Steps', value: (r) => r.steps, className: 'mono num', searchable: false, render: (r) => r.steps ?? '—' },
   {
@@ -96,6 +100,7 @@ function OutcomeStrip({ runs }: { runs: RunRow[] }) {
 /** §16.3 runs board: KPI tiles (status-group filters), outcome strip, sortable/filterable table. */
 export function RunsList() {
   const { runs, error, updatedAt } = useRuns();
+  usePageTitle('Runs');
   const [state, setState] = useTableState('');
 
   const statusFilter = (status: string | null): TableState => ({ ...emptyState(), sort: state.sort, filters: status ? { status } : {} });
@@ -116,7 +121,7 @@ export function RunsList() {
       <header className="page-head">
         <div>
           <p className="eyebrow">Runs board</p>
-          <h1>Test runs</h1>
+          <h1 tabIndex={-1}>Test runs</h1>
           <p className="lede">Every agent run, its verdict and the evidence behind it.</p>
         </div>
         <a className="btn primary" href="#/new">
@@ -180,9 +185,7 @@ export function RunsList() {
           rowClassName={(r) => `tone-row-${toneOf(badgeOf(r.status).cls)}`}
           toolbarExtra={
             <>
-              <span className="toolbar-note mono">
-                {updatedAt ? `synced ${new Date(updatedAt).toISOString().slice(11, 19)}Z` : ''} · auto-refresh
-              </span>
+              <span className="toolbar-note mono">{updatedAt ? `updated ${fmtClock(new Date(updatedAt))}` : ''} · auto-refresh</span>
               <button type="button" className="btn small" onClick={() => void refreshRuns()}>
                 Refresh
               </button>

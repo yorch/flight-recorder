@@ -2,9 +2,10 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { TimelineEvent } from '../events.ts';
+import type { RunStatus, TimelineEvent } from '../events.ts';
 import { buildChapters, runStatusForChapters, toVtt } from './chapters.ts';
 import { chooseDuration } from './duration.ts';
+import { parseEventLog } from './eventlog.ts';
 import { PARAMS } from './params.ts';
 import { buildTimeMap, outputDuration, setptsExpr } from './timemap.ts';
 import { buildZoomWindows, zoomExprs } from './zoom.ts';
@@ -19,6 +20,8 @@ async function ffprobe(args: string[]): Promise<string> {
 /** Raw duration: format=duration, falling back to last packet pts_time (§7.4). */
 export async function rawDuration(file: string): Promise<number> {
   const fmt = await ffprobe(['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file]).catch(() => 'N/A');
+  // The packet probe reads the whole file, so it only runs when the container has no usable duration.
+  if (Number(fmt.trim()) > 0) return chooseDuration(fmt, '');
   const packets = await ffprobe([
     '-v',
     'error',
@@ -33,17 +36,32 @@ export async function rawDuration(file: string): Promise<number> {
   return chooseDuration(fmt, packets);
 }
 
+/** Makes chapters.json, if there is one, agree with run.json: a run can still fail after its RUN_END event (§8). */
+export function setChaptersVerdict(runDir: string, status: RunStatus, summary: string): void {
+  const file = path.join(runDir, 'chapters.json');
+  if (!fs.existsSync(file)) return;
+  const old = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (old.status !== status || old.summary !== summary) writeChapters(file, { ...old, status, summary });
+}
+
+const writeChapters = (file: string, chapters: object) => fs.writeFileSync(file, `${JSON.stringify(chapters, null, 2)}\n`);
+
+/** The verdict in run.json, when this is a later re-run of post-processing. */
+function finalVerdict(runDir: string): { status: RunStatus; summary: string } | null {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Post-processes a run directory (§7): timemap.json, filter.txt,
  * final.mp4, chapters.json, chapters.vtt. Tolerates truncated event logs.
  */
 export async function runPostprocess(runDir: string): Promise<void> {
   const rawFile = path.join(runDir, 'raw.mkv');
-  const events: TimelineEvent[] = fs
-    .readFileSync(path.join(runDir, 'events.jsonl'), 'utf8')
-    .split('\n')
-    .filter(Boolean)
-    .map((l) => JSON.parse(l) as TimelineEvent);
+  const events = parseEventLog(fs.readFileSync(path.join(runDir, 'events.jsonl'), 'utf8'));
 
   const runStart = events.find((e) => e.type === 'RUN_START') as Extract<TimelineEvent, { type: 'RUN_START' }> | undefined;
   const runEnd = events.find((e) => e.type === 'RUN_END') as Extract<TimelineEvent, { type: 'RUN_END' }> | undefined;
@@ -95,21 +113,23 @@ export async function runPostprocess(runDir: string): Promise<void> {
     renderLog.write(String(stderr));
   } catch (err) {
     renderLog.write(err instanceof Error && 'stderr' in err ? String((err as { stderr: string }).stderr) : String(err));
+    fs.rmSync(path.join(runDir, 'final.mp4'), { force: true }); // never leave a partial video behind
     throw err;
   } finally {
     renderLog.end();
   }
 
   const chapters = buildChapters(events, segments, rel);
+  const verdict = finalVerdict(runDir);
   const chaptersJson = {
     run_id: runStart?.run_id ?? path.basename(runDir),
     test: runStart?.test ?? 'unknown',
-    status: runStatusForChapters(runEnd),
-    summary: runEnd?.summary ?? '',
+    status: verdict?.status ?? runStatusForChapters(runEnd),
+    summary: verdict?.summary ?? runEnd?.summary ?? '',
     duration: outputDuration(segments),
     video: 'final.mp4',
     chapters,
   };
-  fs.writeFileSync(path.join(runDir, 'chapters.json'), `${JSON.stringify(chaptersJson, null, 2)}\n`);
+  writeChapters(path.join(runDir, 'chapters.json'), chaptersJson);
   fs.writeFileSync(path.join(runDir, 'chapters.vtt'), toVtt(chapters));
 }

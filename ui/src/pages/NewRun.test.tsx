@@ -19,6 +19,7 @@ describe('NewRun', () => {
   });
   afterEach(() => {
     cleanup();
+    sessionStorage.clear();
     vi.unstubAllGlobals();
     window.location.hash = '';
   });
@@ -26,7 +27,8 @@ describe('NewRun', () => {
   it('keeps the e2e field contract and submits the multipart form', async () => {
     const v = render(<NewRun />);
     const q = <T extends Element>(sel: string) => v.container.querySelector(sel) as T;
-    await waitFor(() => expect(q<HTMLSelectElement>('#f-model').value).toBe('stub'));
+    await waitFor(() => expect(q<HTMLSelectElement>('#f-model').value).toBe('anthropic/claude-opus-5-5'));
+    fireEvent.change(q('#f-model'), { target: { value: 'stub' } });
     expect(q('#f-model option[value="stub"]')).not.toBeNull();
     fireEvent.change(q('#f-title'), { target: { value: 'UI e2e blog' } });
     fireEvent.change(q('#f-instructions'), { target: { value: 'post a blog' } });
@@ -58,11 +60,93 @@ describe('NewRun', () => {
   it('rejects an invalid stub script before posting', async () => {
     const v = render(<NewRun />);
     const q = <T extends Element>(sel: string) => v.container.querySelector(sel) as T;
-    await waitFor(() => expect(q<HTMLSelectElement>('#f-model').value).toBe('stub'));
+    await waitFor(() => expect(q<HTMLSelectElement>('#f-model').value).toBe('anthropic/claude-opus-5-5'));
+    fireEvent.change(q('#f-model'), { target: { value: 'stub' } });
     fireEvent.change(q('#f-instructions'), { target: { value: 'x' } });
+    fireEvent.change(q('#f-start'), { target: { value: 'http://app.test/' } });
     fireEvent.change(q('#f-stub'), { target: { value: '{nope' } });
     fireEvent.submit(q('form'));
     expect(v.getByRole('alert').textContent).toBe('Stub script must be valid JSON.');
     expect(sent).toBeNull();
+  });
+
+  const fill = async (v: ReturnType<typeof render>) => {
+    const q = <T extends Element>(sel: string) => v.container.querySelector(sel) as T;
+    await waitFor(() => expect(q<HTMLSelectElement>('#f-model').value).toBe('anthropic/claude-opus-5-5'));
+    fireEvent.change(q('#f-model'), { target: { value: 'stub' } });
+    fireEvent.change(q('#f-instructions'), { target: { value: 'long brief' } });
+    fireEvent.change(q('#f-start'), { target: { value: 'http://app.test/' } });
+    return q;
+  };
+
+  it('marks and focuses the invalid field, and does not post', async () => {
+    const v = render(<NewRun />);
+    const q = await fill(v);
+    fireEvent.change(q('#f-origins'), { target: { value: 'sso.example' } });
+    fireEvent.submit(q('form'));
+    expect(document.activeElement).toBe(q('#f-origins'));
+    expect(q('#f-origins').getAttribute('aria-invalid')).toBe('true');
+    expect(q('#f-origins-error').textContent).toContain('sso.example');
+    expect(sent).toBeNull();
+    fireEvent.change(q('#f-origins'), { target: { value: 'https://sso.example' } });
+    expect(q('#f-origins-error')).toBeNull();
+  });
+
+  it('keeps an unsent form when the page is left, and drops it once sent', async () => {
+    const first = render(<NewRun />);
+    const q1 = await fill(first);
+    fireEvent.click(q1('[data-cred="TEST_USER_EMAIL"]'));
+    fireEvent.click(q1('[data-cred="TEST_USER_EMAIL:email"]'));
+    first.unmount();
+    const second = render(<NewRun />);
+    const q2 = <T extends Element>(sel: string) => second.container.querySelector(sel) as T;
+    expect(q2<HTMLTextAreaElement>('#f-instructions').value).toBe('long brief');
+    await waitFor(() => expect(q2<HTMLInputElement>('[data-cred="TEST_USER_EMAIL:email"]').checked).toBe(true));
+    await act(async () => fireEvent.submit(q2('form')));
+    await waitFor(() => expect(window.location.hash).toBe('#/run/20261031-120000-abcd'));
+    second.unmount();
+    const third = render(<NewRun />);
+    expect(third.container.querySelector<HTMLTextAreaElement>('#f-instructions')?.value).toBe('');
+  });
+
+  it('does not navigate when the answer comes after the page was left', async () => {
+    let answer: (r: Response) => void = () => {};
+    const v = render(<NewRun />);
+    const q = await fill(v);
+    vi.stubGlobal('fetch', () => new Promise<Response>((res) => (answer = res)));
+    fireEvent.submit(q('form'));
+    v.unmount();
+    window.location.hash = '#/';
+    await act(async () => answer(new Response(JSON.stringify({ run_id: '20261031-120000-abcd' }), { status: 201 })));
+    expect(window.location.hash).toBe('#/');
+  });
+
+  it('lists files with their size, checks the limits and removes one file', async () => {
+    const v = render(<NewRun />);
+    const q = await fill(v);
+    const big = new File(['x'], 'big.bin');
+    Object.defineProperty(big, 'size', { value: 26 * 1024 * 1024 });
+    Object.defineProperty(q('#f-assets'), 'files', { value: [new File(['hello'], 'hero.png'), big] });
+    fireEvent.change(q('#f-assets'));
+    expect(v.getByText('5 B')).toBeTruthy();
+    expect(q('#f-assets-error').textContent).toContain('big.bin is 26.0 MB');
+    fireEvent.click(v.getByLabelText('Remove big.bin'));
+    expect(q('#f-assets-error')).toBeNull();
+    await act(async () => fireEvent.submit(q('form')));
+    expect((sent as unknown as FormData).getAll('assets')).toHaveLength(1);
+  });
+
+  it('says that models failed to load, blocks submit, and recovers on Retry', async () => {
+    const ok = globalThis.fetch;
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: 'boom' }), { status: 500 }));
+    const v = render(<NewRun />);
+    await waitFor(() => expect(v.getByText(/Could not load the models/)).toBeTruthy());
+    expect(v.getByText(/Could not load the credentials/)).toBeTruthy();
+    expect(v.queryByText(/No credentials/)).toBeNull();
+    const submit = v.container.querySelector('button[type="submit"]') as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    vi.stubGlobal('fetch', ok);
+    fireEvent.click(v.getAllByText('Retry')[0] as HTMLElement);
+    await waitFor(() => expect(submit.disabled).toBe(false));
   });
 });

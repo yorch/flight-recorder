@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import * as z from 'zod';
+import { isReservedSecret } from './reserved-secrets.ts';
 
 // The same rules gen-squid-conf enforces (§2.4): an invalid spec fails fast here too.
 const ORIGIN_RE = /^(https?):\/\/([^/:]+)(:([0-9]+))?\/?$/;
@@ -17,31 +18,49 @@ const isValidHostEntry = (h: string): boolean => {
   return HOST_PART_RE.test(h.replace(/:[0-9]{1,5}$/, ''));
 };
 
-export const SecretBindingSchema = z.object({
-  origins: z.array(z.string().min(1)).min(1),
+const isRegex = (s: string): boolean => {
+  try {
+    new RegExp(s);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** An http(s) origin in the exact form location.origin reports ("https://A.test:443/" -> "https://a.test"). */
+const origin = (error: string) =>
+  z
+    .string()
+    .refine((o) => isValidOrigin(o) && URL.canParse(o), { error })
+    .overwrite((o) => (URL.canParse(o) ? new URL(o).origin : o));
+
+export const SecretBindingSchema = z.strictObject({
+  origins: z.array(origin('invalid secret origin (use scheme://host[:port])')).min(1),
   input_types: z.array(z.string().min(1)).min(1),
 });
 export type SecretBinding = z.infer<typeof SecretBindingSchema>;
 
+const secretName = z
+  .string()
+  .regex(/^[A-Za-z0-9_]+$/, { error: 'secret names use only letters, digits and _' })
+  .refine((n) => !isReservedSecret(n), { error: 'this is a platform key and may not be used by a run' });
+
 export const ExpectationSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('visible'), role: z.string().min(1), name: z.string() }),
-  z.object({ kind: z.literal('text'), role: z.string().min(1), name: z.string(), contains: z.string().min(1) }),
-  z.object({ kind: z.literal('url'), matches: z.string().min(1) }),
+  z.strictObject({ kind: z.literal('visible'), role: z.string().min(1), name: z.string() }),
+  z.strictObject({ kind: z.literal('text'), role: z.string().min(1), name: z.string(), contains: z.string().min(1) }),
+  z.strictObject({ kind: z.literal('url'), matches: z.string().min(1).refine(isRegex, { error: 'not a valid regular expression' }) }),
 ]);
 export type Expectation = z.infer<typeof ExpectationSchema>;
 
-export const TestSpecSchema = z.object({
+export const TestSpecSchema = z.strictObject({
   name: z.string().min(1),
   title: z.string().min(1).max(80).optional(),
   start_url: z.string().min(1),
   goal: z.string(),
-  allowed_origins: z
-    .array(z.string().refine(isValidOrigin, { error: 'invalid allowed_origins entry' }))
-    .min(1)
-    .optional(),
+  allowed_origins: z.array(origin('invalid allowed_origins entry')).min(1).optional(),
   allowed_hosts: z.array(z.string().refine(isValidHostEntry, { error: 'invalid allowed_hosts entry' })).optional(),
-  expect: z.array(ExpectationSchema).optional(),
-  secrets: z.record(z.string(), SecretBindingSchema).optional(),
+  expect: z.array(ExpectationSchema).min(1).optional(),
+  secrets: z.record(secretName, SecretBindingSchema).optional(),
   assets: z.array(z.string().min(1)).max(20).optional(),
   review_plan: z.boolean().optional(),
   approval_timeout_s: z.number().positive().optional(),
@@ -97,6 +116,13 @@ export interface Config {
   screen: { width: number; height: number };
 }
 
+/** AGENT_MODEL is <provider>/<model-id>; for stubs the id is a script path. */
+export function parseModelId(id: string): { provider: string; model: string } {
+  const slash = id.indexOf('/');
+  if (slash <= 0 || slash === id.length - 1) throw new Error(`the model must be <provider>/<model-id>, got '${id}'`);
+  return { provider: id.slice(0, slash), model: id.slice(slash + 1) };
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const need = (k: string): string => {
     const v = env[k];
@@ -104,14 +130,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     return v;
   };
   const agentModel = need('AGENT_MODEL');
-  const slash = agentModel.indexOf('/');
-  if (slash <= 0) throw new Error(`AGENT_MODEL must be <provider>/<model-id>, got ${agentModel}`);
   return {
     runId: need('RUN_ID'),
     testFile: need('TEST_FILE'),
     agentModel,
-    provider: agentModel.slice(0, slash),
-    model: agentModel.slice(slash + 1),
+    ...parseModelId(agentModel),
     cdpUrl: env.CDP_URL ?? 'http://127.0.0.1:9222',
     artifactRoot: env.ARTIFACT_ROOT ?? '/artifacts',
     display: env.DISPLAY ?? ':99',

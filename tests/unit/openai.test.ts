@@ -95,7 +95,7 @@ describe('OpenAIClient.next', () => {
     assert.match(a.summary, /cannot/);
   });
 
-  it('throws on API error and empty output', async () => {
+  it('throws on API error; empty output is an unusable reply', async () => {
     const bad = new OpenAIClient({
       model: 'gpt-5',
       secretsDir: dir,
@@ -107,7 +107,9 @@ describe('OpenAIClient.next', () => {
       secretsDir: dir,
       fetchFn: (async () => new Response('{"output":[]}', { status: 200 })) as typeof fetch,
     });
-    await assert.rejects(() => empty.next({ spec, observation: {} as never, history: [], schema: {} }), /no output text/);
+    const reply = await empty.next({ spec, observation: {} as never, history: [], schema: {} });
+    assert.equal(reply.raw, null);
+    assert.match(must(reply.error), /no text/);
     // A 500 is retryable: postJson backs off four times before throwing (~7s).
   }, 30_000);
 

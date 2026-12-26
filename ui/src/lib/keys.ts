@@ -74,3 +74,23 @@ export function neighbour(ids: readonly string[], current: string | null, delta:
   if (i < 0) return delta === 1 ? (ids[0] ?? null) : (ids.at(-1) ?? null);
   return ids[Math.min(ids.length - 1, Math.max(0, i + delta))] ?? null;
 }
+
+const OFF_KEY = 'fr.shortcuts';
+
+/** Single-key shortcuts can be turned off (WCAG 2.1.4); the choice is remembered in this browser. */
+export function shortcutsEnabled(): boolean {
+  try {
+    return localStorage.getItem(OFF_KEY) !== 'off';
+  } catch {
+    return true;
+  }
+}
+
+export function setShortcutsEnabled(on: boolean): void {
+  try {
+    if (on) localStorage.removeItem(OFF_KEY);
+    else localStorage.setItem(OFF_KEY, 'off');
+  } catch {
+    /* storage blocked: the default stays */
+  }
+}

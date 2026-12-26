@@ -188,7 +188,8 @@ acceptance:
 last:
     #!/usr/bin/env bash
     set -euo pipefail
-    dir=$(ls -1dt artifacts/*/ 2>/dev/null | head -1 || true)
+    # run ids only: artifacts/ also holds sites-log/ and acceptance-*/
+    dir=$(ls -1dt artifacts/20*-*/ 2>/dev/null | head -1 || true)
     if [ -z "$dir" ]; then echo "no runs under artifacts/"; exit 0; fi
     echo "run: $dir"
     if [ -f "$dir/report.md" ]; then cat "$dir/report.md"; else cat "$dir/run.json"; fi

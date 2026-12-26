@@ -5,7 +5,7 @@ import { activeChapter, buildChapters, runStatusForChapters, toVtt } from '../..
 import { chooseDuration } from '../../src/postprocess/duration.ts';
 import { PARAMS } from '../../src/postprocess/params.ts';
 import { buildTimeMap, mapTime, outputDuration, setptsExpr, subtract } from '../../src/postprocess/timemap.ts';
-import { buildZoomWindows, zoomExprs } from '../../src/postprocess/zoom.ts';
+import { buildZoomWindows, type ZoomWindow, zoomExprs } from '../../src/postprocess/zoom.ts';
 
 const T0 = 1_000_000;
 const ev = (t: number, rest: EventInput): TimelineEvent => ({ seq: 0, t_ms: T0 + t * 1000, ...rest }) as TimelineEvent;
@@ -152,17 +152,8 @@ describe('buildTimeMap', () => {
 });
 
 describe('setptsExpr', () => {
-  /** Tiny evaluator for "k*clip(T-a,0,b)+..." terms. */
-  function evalExpr(expr: string, T: number): number {
-    let sum = 0;
-    for (const term of expr.split('+')) {
-      const m = /^([\d.]+)\*clip\(T-([\d.]+),0,([\d.]+)\)$/.exec(term.trim());
-      assert.ok(m, `bad term ${term}`);
-      const [, k, a, b] = m;
-      sum += Number(k) * Math.min(Math.max(T - Number(a), 0), Number(b));
-    }
-    return sum;
-  }
+  const clip = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
+  const evalExpr = (expr: string, T: number): number => new Function('T', 'clip', `return ${expr}`)(T, clip) as number;
   it('evaluates identically to mapTime at many T', () => {
     const { events, r } = scenario();
     const segs = buildTimeMap(events, r, 40);
@@ -210,7 +201,7 @@ describe('buildZoomWindows', () => {
     }
     assert.ok(Math.abs(wins[0].start - (mapTime(segs, r(events[5].t_ms)) - PARAMS.ZOOM_RAMP)) < 1e-6);
   });
-  it('merges windows closer than ZOOM_MERGE_GAP with union box', () => {
+  it('merges near targets closer than ZOOM_MERGE_GAP with union box', () => {
     const close: TimelineEvent[] = [
       ev(0, { type: 'ACTION_START', step_id: 'a', label: '1', action: 'click', mode: 'ELEMENT' }),
       ev(0.1, { type: 'ACTION_TARGET', step_id: 'a', point: { x: 0, y: 0 }, box: { x: 0, y: 0, width: 10, height: 10 } }),
@@ -233,21 +224,27 @@ describe('zoomExprs', () => {
   it('returns identity for no windows', () => {
     assert.deepEqual(zoomExprs([], 1920, 1080), { z: '1', x: '0', y: '0' });
   });
-  it('clamps zoom level to [1, ZOOM_MAX] and emits trapezoid weights', () => {
-    const wins = buildZoomWindows(scenario().events, buildTimeMap(scenario().events, rel(T0), 40), rel(T0), SCREEN);
+  const evalAt = (wins: ZoomWindow[], t: number) => {
     const { z, x, y } = zoomExprs(wins, 1920, 1080);
-    assert.match(z, /^1\+/);
-    assert.match(z, /clip\(\(it-/);
-    assert.match(z, /clip\(\(.*-it\)/);
-    assert.match(x, /^clip\(/);
-    assert.match(y, /^clip\(/);
-    // tiny box 40x40: level = min(1920/(40*3),1080/(40*3))=9 -> clamped to 2
-    assert.match(z, /1\.000\*clip/);
+    const clip = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
+    return new Function('it', 'clip', 'cos', 'PI', `return [${z},${x},${y}]`)(t, clip, Math.cos, Math.PI) as number[];
+  };
+  it('clamps zoom level to ZOOM_MAX and ramps in and out over ZOOM_RAMP', () => {
+    const [w] = buildZoomWindows(scenario().events, buildTimeMap(scenario().events, rel(T0), 40), rel(T0), SCREEN);
+    const near = (got: number[], want: number[]) =>
+      assert.ok(
+        got.every((v, i) => Math.abs(v - want[i]) < 0.01),
+        `${got} != ${want}`,
+      );
+    near(evalAt([w], w.start), [1, 0, 0]);
+    // tiny box 40x40 at (80,80): level = min(1920/(40*3),1080/(40*3))=9 -> clamped to 2, view clamped to the corner
+    near(evalAt([w], w.start + PARAMS.ZOOM_RAMP), [2, 0, 0]);
+    near(evalAt([w], w.end - PARAMS.ZOOM_RAMP), [2, 0, 0]);
+    near(evalAt([w], w.end), [1, 0, 0]);
   });
-  it('large box gives zoom ~1', () => {
+  it('box larger than the frame leaves the full frame', () => {
     const w = [{ start: 1, end: 3, box: { x: 0, y: 0, width: 2000, height: 1100 } }];
-    const { z } = zoomExprs(w, 1920, 1080);
-    assert.match(z, /0\.000\*clip/);
+    for (const t of [0, 1.2, 2, 2.8, 4]) assert.deepEqual(evalAt(w, t), [1, 0, 0]);
   });
 });
 

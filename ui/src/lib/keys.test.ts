@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isEditable, neighbour, resolveKey } from './keys.ts';
+import { isEditable, neighbour, resolveKey, setShortcutsEnabled, shortcutsEnabled } from './keys.ts';
 
 describe('resolveKey', () => {
   it('maps single keys', () => {
@@ -60,5 +60,15 @@ describe('neighbour', () => {
     expect(neighbour(ids, null, 1)).toBe('a');
     expect(neighbour(ids, 'zzz', -1)).toBe('c');
     expect(neighbour([], null, 1)).toBeNull();
+  });
+});
+
+describe('shortcuts switch', () => {
+  it('is on by default and remembers being turned off', () => {
+    expect(shortcutsEnabled()).toBe(true);
+    setShortcutsEnabled(false);
+    expect(shortcutsEnabled()).toBe(false);
+    setShortcutsEnabled(true);
+    expect(shortcutsEnabled()).toBe(true);
   });
 });

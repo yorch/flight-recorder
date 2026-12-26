@@ -49,4 +49,18 @@ describe('runs store', () => {
     expect(runsSnapshot().error).toBe('down');
     expect(runsSnapshot().runs).toHaveLength(1);
   });
+
+  it('keeps polling after a request that never answers', async () => {
+    fetchMock.mockImplementationOnce(
+      (_url: string, init: RequestInit) =>
+        new Promise((_res, rej) => init.signal?.addEventListener('abort', () => rej((init.signal as AbortSignal).reason))),
+    );
+    const off = subscribeRuns(() => {});
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(runsSnapshot().error).toMatch(/did not answer within 10 seconds/);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(runsSnapshot().error).toBeNull();
+    off();
+  });
 });

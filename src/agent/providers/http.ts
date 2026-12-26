@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
+import { raceAbort } from '../abort.ts';
 
 export class ProviderHttpError extends Error {
   readonly status: number;
@@ -36,6 +37,8 @@ export interface PostJsonOpts {
   timeoutMs?: number;
   sleep?: (ms: number) => Promise<void>;
   rand?: () => number;
+  /** Cancels the attempt in flight and the waits between attempts; the call rejects with its reason. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -52,17 +55,19 @@ export async function postJson<T = unknown>(
 ): Promise<T> {
   const attempts = opts.attempts ?? 4;
   const timeoutMs = opts.timeoutMs ?? 120_000;
-  const doSleep = opts.sleep ?? ((ms: number) => sleep(ms));
+  const { signal } = opts;
+  const wait = (ms: number) => raceAbort(opts.sleep ? opts.sleep(ms) : sleep(ms), signal);
   const serialized = JSON.stringify(body);
 
   let lastErr: unknown = new Error('postJson: no attempts');
   for (let i = 0; i < attempts; i++) {
+    if (signal?.aborted) throw signal.reason;
     try {
       const resp = await fetchFn(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json', ...headers },
         body: serialized,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
       });
       const text = await resp.text();
       let data: unknown = {};
@@ -76,13 +81,13 @@ export async function postJson<T = unknown>(
       if (!RETRYABLE_STATUS.has(resp.status)) throw new ProviderHttpError(resp.status, msg);
       lastErr = new ProviderHttpError(resp.status, msg);
       if (i === attempts - 1) break;
-      const wait = retryAfterMs(resp.headers) ?? backoffMs(i, opts.rand ?? Math.random);
-      await doSleep(Math.min(CAP_MS * 2, wait));
+      await wait(Math.min(CAP_MS * 2, retryAfterMs(resp.headers) ?? backoffMs(i, opts.rand)));
     } catch (err) {
+      if (signal?.aborted) throw signal.reason;
       if (err instanceof ProviderHttpError) throw err;
       lastErr = err; // network error / abort
       if (i === attempts - 1) break;
-      await doSleep(backoffMs(i, opts.rand ?? Math.random));
+      await wait(backoffMs(i, opts.rand));
     }
   }
   throw lastErr;

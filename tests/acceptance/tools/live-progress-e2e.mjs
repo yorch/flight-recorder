@@ -2,43 +2,23 @@
 // asserts the §16.3 live-progress view fills in over SSE without a reload —
 // phase, per-plan-step statuses, the agent step log, counters, the latest
 // screenshot and the event timeline.
-// Runs inside docker/e2e; same loopback relay as ui-e2e.mjs so the page origin
-// stays 127.0.0.1:7070 and satisfies the Host/Origin guards.
+// Runs inside docker/e2e, sharing e2e-common.mjs with ui-e2e.mjs.
 // Usage: docker run --rm --add-host host.docker.internal:host-gateway \
+//   -v "$PWD/tests/acceptance/tools/e2e-common.mjs:/e2e/e2e-common.mjs:ro" \
 //   -e E2E_RUN_ID=<id> --entrypoint node flight-recorder-e2e /e2e/live-progress-e2e.mjs
 // Prints progress lines and a final `E2E_RESULT {json}`; exit 0 on pass.
 
-import net from 'node:net';
 import { chromium } from 'playwright';
+import { BASE, failer, startRelay, step } from './e2e-common.mjs';
 
-const UPSTREAM = process.env.UI_UPSTREAM ?? 'host.docker.internal:7070';
-const BASE = process.env.UI_BASE ?? 'http://127.0.0.1:7070';
 const RUN_ID = process.env.E2E_RUN_ID ?? '';
-const RELAY_PORT = Number(new URL(BASE).port || 80);
 
 const ev = { runId: RUN_ID };
-const step = (msg) => console.log(`[e2e] ${msg}`);
-const fail = (msg) => {
-  ev.error = msg;
-  console.log(`E2E_RESULT ${JSON.stringify({ ...ev, ok: false })}`);
-  process.exit(1);
-};
+const fail = failer(ev);
 
 if (!RUN_ID) fail('E2E_RUN_ID is required');
 
-// --- loopback relay (identical to ui-e2e.mjs) ---
-const [upHost, upPort] = UPSTREAM.split(':');
-const relay = net.createServer((c) => {
-  const u = net.createConnection(Number(upPort), upHost);
-  c.pipe(u).pipe(c);
-  c.on('error', () => {});
-  u.on('error', () => {});
-});
-await new Promise((res, rej) => {
-  relay.once('error', rej);
-  relay.listen(RELAY_PORT, '127.0.0.1', res);
-});
-step(`relay 127.0.0.1:${RELAY_PORT} -> ${UPSTREAM}`);
+const relay = await startRelay();
 
 let browser;
 try {

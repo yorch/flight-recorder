@@ -1,11 +1,11 @@
 import type { ReactNode } from 'react';
-import { badgeOf, toneOf } from '../lib/status.ts';
+import { badgeOf, STATUS_HELP, toneOf } from '../lib/status.ts';
 
 /** Run-status mark: square LED + mono label, coloured by the shared tone language. */
 export function StatusBadge({ status, testId, size }: { status: string | null | undefined; testId?: string; size?: 'lg' }) {
   const b = badgeOf(status);
   return (
-    <span className={`tag badge badge-${b.cls}${size ? ` tag-${size}` : ''}`} data-tone={toneOf(b.cls)} data-testid={testId}>
+    <span className={`tag badge${size ? ` tag-${size}` : ''}`} data-tone={toneOf(b.cls)} data-testid={testId} title={STATUS_HELP[b.cls]}>
       {b.text}
     </span>
   );

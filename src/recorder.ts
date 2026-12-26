@@ -8,6 +8,9 @@ type RecorderConfig = Size & { display: string; fps: number };
 export class ScreenRecorder {
   private readonly cfg: RecorderConfig;
   private proc: ChildProcess | undefined;
+  private stopping = false;
+  /** Why the capture ended without stop() being called: the video is missing or cut short (§5.1). */
+  failure: string | null = null;
 
   constructor(cfg: RecorderConfig) {
     this.cfg = cfg;
@@ -53,6 +56,7 @@ export class ScreenRecorder {
     const stderr = proc.stderr;
     if (!stderr) throw new Error('ffmpeg stderr unavailable');
     stderr.pipe(createWriteStream(logFile));
+    proc.stdin?.on('error', () => {}); // EPIPE when ffmpeg dies before stop() writes 'q'
 
     return new Promise((resolve, reject) => {
       let buf = '';
@@ -66,17 +70,22 @@ export class ScreenRecorder {
         resolve(parseFloat(m[1] ?? '0') * 1000);
       };
       stderr.on('data', onData);
-      proc.once('exit', (code) => {
+      const onDeath = (reason: string) => {
+        if (this.stopping) return;
+        this.failure ??= reason;
         clearTimeout(timer);
-        reject(new Error(`ffmpeg exited early (code ${code})`));
-      });
+        reject(new Error(this.failure)); // no effect once started
+      };
+      proc.once('error', (err) => onDeath(`ffmpeg failed: ${err.message}`));
+      proc.once('exit', (code, signal) => onDeath(`ffmpeg exited early (${signal ? `signal ${signal}` : `code ${code}`})`));
     });
   }
 
   /** Asks ffmpeg to finish ('q' on stdin) and waits for it to exit; SIGKILL after 10s. */
   async stop(): Promise<void> {
     const proc = this.proc;
-    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+    if (!proc || this.failure || proc.exitCode !== null || proc.signalCode !== null) return;
+    this.stopping = true;
     const exited = once(proc, 'exit');
     const killer = setTimeout(() => proc.kill('SIGKILL'), 10_000);
     proc.stdin?.end('q');

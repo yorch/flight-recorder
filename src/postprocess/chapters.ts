@@ -42,16 +42,20 @@ export function buildChapters(events: TimelineEvent[], segs: Segment[], rel: (ms
     ch.end = chapters[i + 1]?.start ?? total;
   });
   if (chapters.length) chapters[0].start = 0;
-  return chapters;
+  // Actions past the end of a truncated video would become zero-length cues.
+  return chapters.filter((c) => Math.round(c.end * 1000) > Math.round(c.start * 1000));
 }
 
 const vttTime = (s: number) => new Date(Math.round(s * 1000)).toISOString().slice(11, 23);
+
+/** A cue title must stay on one line and never contain the `-->` timing arrow. */
+const cueTitle = (s: string) => s.replace(/\s+/g, ' ').replace(/-{2,}>/g, '->');
 
 export const toVtt = (chapters: Chapter[]): string =>
   [
     'WEBVTT',
     '',
-    ...chapters.flatMap((c) => [c.id, `${vttTime(c.start)} --> ${vttTime(c.end)}`, `${c.title.replaceAll('-->', '->')} (${c.status})`, '']),
+    ...chapters.flatMap((c) => [c.id, `${vttTime(c.start)} --> ${vttTime(c.end)}`, `${cueTitle(c.title)} (${c.status})`, '']),
   ].join('\n');
 
 export const activeChapter = (chapters: Chapter[], t: number): Chapter | null => chapters.findLast((c) => t >= c.start) ?? null;

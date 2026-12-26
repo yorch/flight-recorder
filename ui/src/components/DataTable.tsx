@@ -31,12 +31,16 @@ interface Props<T> {
   noun?: string;
 }
 
+/** Rows rendered at a time: a 5000-row log would otherwise put ~70,000 nodes in the page. */
+export const PAGE_ROWS = 200;
+
 const ARIA_SORT = { asc: 'ascending', desc: 'descending' } as const;
 
 /** Sortable, filterable table: header click cycles asc → desc → none; filters sit in a header row. */
 export function DataTable<T>(p: Props<T>) {
   const { columns, rows, state, onState } = p;
   const [open, setOpen] = useState<Set<string | number>>(() => new Set());
+  const [limit, setLimit] = useState(PAGE_ROWS);
   const visible = useMemo(() => applyTable(rows, columns, state, p.haystack), [rows, columns, state, p.haystack]);
   const hasFilters = columns.some((c) => c.filter);
   const filtered = isFiltered(state);
@@ -130,7 +134,7 @@ export function DataTable<T>(p: Props<T>) {
             )}
           </thead>
           <tbody>
-            {visible.map((row) => {
+            {visible.slice(0, limit).map((row) => {
               const k = p.rowKey(row);
               const expanded = open.has(k);
               return (
@@ -169,6 +173,16 @@ export function DataTable<T>(p: Props<T>) {
           </tbody>
         </table>
       </div>
+      {visible.length > limit && (
+        <div className="table-more">
+          <span className="table-count">
+            Showing {limit} of {visible.length}
+          </span>
+          <button type="button" className="btn small" onClick={() => setLimit((n) => n + PAGE_ROWS)}>
+            Show {Math.min(PAGE_ROWS, visible.length - limit)} more
+          </button>
+        </div>
+      )}
     </div>
   );
 }

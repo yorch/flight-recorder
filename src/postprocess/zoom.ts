@@ -1,6 +1,6 @@
 import type { Box, Size, TimelineEvent } from '../events.ts';
 import { PARAMS } from './params.ts';
-import { mapTime, type Segment } from './timemap.ts';
+import { mapTime, type Segment, sumExpr } from './timemap.ts';
 
 export interface ZoomWindow {
   start: number; // output seconds
@@ -14,17 +14,20 @@ const unionBox = (a: Box, b: Box): Box => {
   return { x, y, width: Math.max(a.x + a.width, b.x + b.width) - x, height: Math.max(a.y + a.height, b.y + b.height) - y };
 };
 
+const zoomLevel = (b: Box, s: Size, p = PARAMS) =>
+  Math.min(p.ZOOM_MAX, Math.max(1, Math.min(s.width / (b.width * p.ZOOM_CONTEXT), s.height / (b.height * p.ZOOM_CONTEXT))));
+
 /**
  * Zoom windows in output time (§7.3). Each action with an ACTION_TARGET zooms from
  * mapTime(target) − ZOOM_RAMP to mapTime(ACTION_END + ZOOM_HOLD); coordinate-mode
- * actions use DEFAULT_TARGET centered on the point. Windows closer than
- * ZOOM_MERGE_GAP merge with the union box.
+ * actions use DEFAULT_TARGET centered on the point. Windows closer than ZOOM_MERGE_GAP
+ * merge if the union box still zooms to ZOOM_MERGE_MIN, or as far as either box alone.
  */
 export function buildZoomWindows(
   events: TimelineEvent[],
   segments: Segment[],
   rel: (ms: number) => number,
-  _screen: Size,
+  screen: Size,
   p = PARAMS,
 ): ZoomWindow[] {
   const target = new Map<string, { point: { x: number; y: number }; box?: Box; t: number }>();
@@ -52,9 +55,16 @@ export function buildZoomWindows(
   const merged: ZoomWindow[] = [];
   for (const w of wins) {
     const last = merged.at(-1);
-    if (last && w.start - last.end <= p.ZOOM_MERGE_GAP) {
+    const union = last && unionBox(last.box, w.box);
+    const level = (b: Box) => zoomLevel(b, screen, p);
+    if (
+      last &&
+      union &&
+      w.start - last.end <= p.ZOOM_MERGE_GAP &&
+      level(union) >= Math.min(p.ZOOM_MERGE_MIN, Math.max(level(last.box), level(w.box)))
+    ) {
       last.end = Math.max(last.end, w.end);
-      last.box = unionBox(last.box, w.box);
+      last.box = union;
     } else {
       merged.push({ ...w });
     }
@@ -62,19 +72,56 @@ export function buildZoomWindows(
   return merged;
 }
 
+interface View {
+  x: number;
+  y: number;
+  scale: number; // visible fraction of the frame, 1/zoom
+}
+
+/**
+ * Camera moves (§7.3), one after another and never overlapping. The camera reaches a window's view at start + ZOOM_RAMP
+ * and leaves it at end − ZOOM_RAMP: straight to the next view if that window is within ZOOM_MERGE_GAP, else to the full
+ * frame. A move never takes less than ZOOM_RAMP; when actions are too close for that, the camera arrives late.
+ */
+export function cameraMoves(wins: ZoomWindow[], W: number, H: number, p = PARAMS): { from: number; to: number; view: View }[] {
+  const full: View = { x: 0, y: 0, scale: 1 };
+  const viewOf = ({ box }: ZoomWindow): View => {
+    const scale = 1 / zoomLevel(box, { width: W, height: H }, p);
+    const fit = (mid: number, size: number) => Math.min(Math.max(mid - (size * scale) / 2, 0), size * (1 - scale));
+    return { x: fit(box.x + box.width / 2, W), y: fit(box.y + box.height / 2, H), scale };
+  };
+  const moves: { from: number; to: number; view: View }[] = [];
+  const move = (leave: number, arrive: number, view: View) => {
+    const from = Math.max(leave, moves.at(-1)?.to ?? 0);
+    moves.push({ from, to: Math.max(arrive, from + p.ZOOM_RAMP), view });
+  };
+  wins.forEach((w, i) => {
+    const next = wins[i + 1];
+    const leave = w.end - p.ZOOM_RAMP;
+    if (i === 0) move(w.start, w.start + p.ZOOM_RAMP, viewOf(w));
+    if (next && next.start - w.end <= p.ZOOM_MERGE_GAP) {
+      move(Math.min(leave, next.start), next.start + p.ZOOM_RAMP, viewOf(next));
+    } else {
+      move(leave, w.end, full);
+      if (next) move(next.start, next.start + p.ZOOM_RAMP, viewOf(next));
+    }
+  });
+  return moves;
+}
+
+/** Each of 1/zoom, x and y is its full-frame value plus one eased step per move, so the camera path is continuous. */
 export function zoomExprs(wins: ZoomWindow[], W: number, H: number, p = PARAMS): { z: string; x: string; y: string } {
   if (!wins.length) return { z: '1', x: '0', y: '0' };
-  const f = (n: number) => n.toFixed(3);
-  const level = (b: Box) => Math.min(p.ZOOM_MAX, Math.max(1, Math.min(W / (b.width * p.ZOOM_CONTEXT), H / (b.height * p.ZOOM_CONTEXT))));
-  const weight = (w: ZoomWindow) => `clip((it-${f(w.start)})/${p.ZOOM_RAMP},0,1)*clip((${f(w.end)}-it)/${p.ZOOM_RAMP},0,1)`;
-  const inside = (w: ZoomWindow) => `between(it,${f(w.start)},${f(w.end)})`;
-  const center = (axis: (b: Box) => number, mid: number) =>
-    `(${wins.map((w) => `${f(axis(w.box))}*${inside(w)}`).join('+')}+${mid}*(1-(${wins.map(inside).join('+')})))`;
-  const cx = center((b) => b.x + b.width / 2, W / 2);
-  const cy = center((b) => b.y + b.height / 2, H / 2);
-  return {
-    z: `1+${wins.map((w) => `${f(level(w.box) - 1)}*${weight(w)}`).join('+')}`,
-    x: `clip(${cx}-iw/zoom/2,0,iw-iw/zoom)`,
-    y: `clip(${cy}-ih/zoom/2,0,ih-ih/zoom)`,
+  const moves = cameraMoves(wins, W, H, p);
+  const path = (key: keyof View, start: number, digits: number) => {
+    let prev = start;
+    const steps = moves.flatMap(({ from, to, view }) => {
+      const value = Number(view[key].toFixed(digits)); // rounded before differencing, so errors do not add up
+      const delta = (value - prev).toFixed(digits);
+      prev = value;
+      return Number(delta) === 0 ? [] : [`${delta}*(0.5-0.5*cos(PI*clip((it-${from.toFixed(3)})/${(to - from).toFixed(3)},0,1)))`];
+    });
+    return `${start}+${sumExpr(steps)}`;
   };
+  return { z: `1/(${path('scale', 1, 6)})`, x: path('x', 0, 3), y: path('y', 0, 3) };
 }

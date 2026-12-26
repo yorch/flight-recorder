@@ -1,7 +1,7 @@
 import { createWriteStream, type WriteStream } from 'node:fs';
 import type { Page, Request } from 'playwright-core';
 import { parseAccessLogLine } from './egress.ts';
-import { redact } from './secrets.ts';
+import { redactDeep } from './secrets.ts';
 
 /** One line of `network.jsonl`: request/response headers only, never bodies (§15.6). */
 export interface NetworkEntry {
@@ -66,7 +66,7 @@ export class NetworkLog {
       this.stream = createWriteStream(this.file, { flags: 'a' });
       this.stream.on('error', () => {}); // a logging failure must never kill the run
     }
-    this.stream.write(`${redact(JSON.stringify(entry))}\n`);
+    this.stream.write(`${JSON.stringify(redactDeep(entry))}\n`);
   }
 
   private async finish(r: Request, failed: boolean): Promise<void> {
@@ -120,6 +120,7 @@ export class NetworkLog {
 }
 
 export const NETWORK_ENTRIES_CAP = 5000;
+const AGENT_PROXY_PORT = 3129; // §2.4: the orchestrator's own port on the egress proxy
 
 export interface NetworkEntriesResult {
   entries: Record<string, unknown>[];
@@ -130,7 +131,7 @@ export interface NetworkEntriesResult {
 /**
  * Shapes `network.jsonl` for `GET /api/runs/:id/network` (§16.2), capped at
  * NETWORK_ENTRIES_CAP. Falls back to `logs/proxy-access.log` (`source: 'proxy'`)
- * when the file is missing or yields no entries; `source: 'none'` when neither exists.
+ * (browser port only) when the file is missing or yields no entries; `source: 'none'` when neither exists.
  */
 export function networkEntries(
   jsonl: string | null | undefined,
@@ -152,7 +153,7 @@ export function networkEntries(
   const proxy: Record<string, unknown>[] = [];
   for (const line of (proxyLog ?? '').split('\n')) {
     const e = parseAccessLogLine(line);
-    if (!e) continue;
+    if (!e || e.listen.endsWith(`:${AGENT_PROXY_PORT}`)) continue; // the model API tunnel is not browser traffic
     proxy.push({
       seq: proxy.length,
       t_ms: Math.round(e.epoch_s * 1000),

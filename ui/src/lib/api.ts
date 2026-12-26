@@ -2,6 +2,11 @@
 // mutations send JSON or multipart bodies — the browser adds the Origin header and
 // the server 403s anything else.
 
+import type { Evaluation, Plan } from '../../../src/agent/plan.ts';
+
+// Type-only: the schema's own types, erased at build time (no server code in the bundle).
+export type { Evaluation, Plan };
+
 export interface RunRow {
   run_id: string;
   title: string | null;
@@ -9,7 +14,9 @@ export interface RunRow {
   submitted_at: string | null;
   runner_state: string | null;
   phase: string | null;
+  /** Merged display status; `ERROR` or `CANCELLED` when the run ended without a run.json. */
   status: string;
+  terminal?: boolean;
   exit_code: number | null;
   summary: string | null;
   started_at: string | null;
@@ -25,39 +32,7 @@ export interface StatusInfo {
   updated_at: string;
 }
 
-export interface PlanStep {
-  id: string;
-  intent: string;
-  expected: string;
-}
-export interface PlanCriterion {
-  id: string;
-  description: string;
-}
-export interface Plan {
-  title: string;
-  steps: PlanStep[];
-  criteria: PlanCriterion[];
-}
-
-export interface EvaluationCriterion {
-  id: string;
-  status: 'MET' | 'NOT_MET' | 'UNCLEAR';
-  evidence: string;
-  screenshots: string[];
-}
-export interface EvaluationIssue {
-  severity: 'high' | 'medium' | 'low';
-  title: string;
-  description: string;
-  plan_step: string | null;
-  screenshot: string | null;
-}
-export interface Evaluation {
-  criteria: EvaluationCriterion[];
-  issues: EvaluationIssue[];
-  conclusions: string;
-}
+export type EvaluationIssue = Evaluation['issues'][number];
 
 export interface RunJson {
   run_id: string;
@@ -91,7 +66,7 @@ export interface ReportCriterion {
   evaluator_status: string;
   evidence: string;
   screenshots: string[];
-  assertions: { step_id: string; label: string; passed: boolean }[];
+  assertions: { step_id: string; label: string; passed: boolean; kind?: string }[];
 }
 export interface Report {
   run_id: string;
@@ -109,7 +84,8 @@ export interface Report {
   issues: EvaluationIssue[];
   conclusions: string;
   assertions: { step_id: string; label: string; criterion: string | null; passed: boolean }[];
-  artifacts: { video: string; raw_video: string; chapters_vtt: string; screenshots: string[] };
+  /** null: this run produced no such file. */
+  artifacts: { video: string | null; raw_video: string | null; chapters_vtt: string | null; screenshots: string[] };
 }
 
 /** §16.3 live progress snapshot (detail API field + SSE `progress` event). */
@@ -132,11 +108,26 @@ export interface LiveProgress {
   events: number;
 }
 
+/** A run that ended without writing run.json. */
+export interface RunEnd {
+  status: string;
+  error: string | null;
+  exit_code: number | null;
+  log_tail?: string | null;
+}
+
 export interface RunDetail {
   run_id: string;
   request: Record<string, unknown> | null;
   spec: Record<string, unknown> | null;
+  /** Merged display status, as in the list rows. */
+  display_status: string;
+  terminal: boolean;
   runner_state: string | null;
+  runner_error: string | null;
+  runner_exit_code: number | null;
+  runner_log_tail: string | null;
+  /** status.json: the harness's own phase. */
   status: StatusInfo | null;
   run: RunJson | null;
   plan: Plan | null;
@@ -193,15 +184,45 @@ export class ApiError extends Error {
   }
 }
 
+/** The sentence shown to a person for any failed call. */
+export function errorText(err: unknown): string {
+  if (err instanceof TypeError) return 'Cannot reach the server. Check that the console is still running.';
+  return err instanceof Error ? err.message : String(err);
+}
+
 async function parse(res: Response): Promise<unknown> {
   const body = (await res.json().catch(() => null)) as { error?: string } | null;
-  if (!res.ok) throw new ApiError(res.status, body?.error ?? `HTTP ${res.status}`);
+  if (!res.ok) throw new ApiError(res.status, body?.error ?? `The server answered with an error (HTTP ${res.status}).`);
   return body;
 }
 
-export async function apiGet<T>(path: string): Promise<T> {
-  return (await parse(await fetch(path))) as T;
+export const GET_TIMEOUT_MS = 10_000;
+
+/** GETs give up after 10 s so a hung request can never stall a poll loop. */
+async function getWith<T>(path: string, read: (res: Response) => Promise<T>): Promise<T> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(new Error('The server did not answer within 10 seconds.')), GET_TIMEOUT_MS);
+  try {
+    return await read(await fetch(path, { signal: ctl.signal }));
+  } finally {
+    clearTimeout(timer);
+  }
 }
+
+export const apiGet = <T>(path: string): Promise<T> => getWith(path, async (res) => (await parse(res)) as T);
+
+/** JSON-lines artifact; a truncated line (killed run) is skipped, not fatal. */
+export const getJsonLines = <T>(path: string): Promise<T[]> =>
+  getWith(path, async (res) => {
+    if (!res.ok) throw new ApiError(res.status, `HTTP ${res.status}`);
+    return (await res.text()).split('\n').flatMap((line) => {
+      try {
+        return line.trim() ? [JSON.parse(line) as T] : [];
+      } catch {
+        return [];
+      }
+    });
+  });
 
 export async function apiPost<T>(path: string, body: unknown): Promise<T> {
   return (await parse(

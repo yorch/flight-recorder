@@ -19,7 +19,12 @@ const base: RunDetail = {
   run_id: ID,
   request: { form: { title: 'UI e2e blog' }, model: 'stub' },
   spec: null,
+  display_status: 'running',
+  terminal: false,
   runner_state: 'running',
+  runner_error: null,
+  runner_exit_code: null,
+  runner_log_tail: null,
   status: { phase: 'running', plan_step: 'p2', step_id: 's0003', updated_at: '2026-10-31T12:00:05Z' },
   run: null,
   plan,
@@ -112,6 +117,8 @@ const chapters: ChaptersFile = {
 };
 const terminal: RunDetail = {
   ...base,
+  display_status: 'PASSED',
+  terminal: true,
   runner_state: 'exited',
   status: { phase: 'passed', plan_step: null, step_id: null, updated_at: '2026-10-31T12:01:00Z' },
   run: { run_id: ID, status: 'PASSED', exit_code: 0, steps: 6, tokens: { input: 10, output: 5 }, egress: report.egress },
@@ -149,7 +156,18 @@ class FakeEventSource {
   readyState = 1;
   onmessage: ((m: MessageEvent) => void) | null = null;
   onerror: (() => void) | null = null;
-  addEventListener() {}
+  onopen: (() => void) | null = null;
+  static all: FakeEventSource[] = [];
+  readonly on = new Map<string, (m: MessageEvent) => void>();
+  constructor() {
+    FakeEventSource.all.push(this);
+  }
+  addEventListener(type: string, cb: (m: MessageEvent) => void) {
+    this.on.set(type, cb);
+  }
+  emit(type: string, data: unknown) {
+    this.on.get(type)?.({ data: JSON.stringify(data) } as MessageEvent);
+  }
   close() {
     this.readyState = 2;
   }
@@ -168,17 +186,24 @@ const isShown = (el: Element | null) => {
 const firstButton = (re: RegExp) => [...document.querySelectorAll('button')].find((b) => re.test(b.textContent ?? ''));
 
 beforeAll(() => {
-  HTMLDialogElement.prototype.showModal = vi.fn();
-  HTMLDialogElement.prototype.close = vi.fn();
+  HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
+    this.setAttribute('open', '');
+  });
+  HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
+    this.removeAttribute('open');
+  });
 });
 
 describe('RunDetailPage', () => {
   beforeEach(() => {
     window.location.hash = `#/run/${ID}`;
+    FakeEventSource.all = [];
+    sessionStorage.clear();
     vi.stubGlobal('EventSource', FakeEventSource);
   });
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     window.location.hash = '';
   });
@@ -211,7 +236,8 @@ describe('RunDetailPage', () => {
   it('awaiting approval: editable plan on the default tab and an Approve plan button', async () => {
     const posts = stubApi({
       ...base,
-      status: { ...(base.status as NonNullable<RunDetail['status']>), phase: 'awaiting_approval' },
+      display_status: 'awaiting_approval',
+      status: { phase: 'awaiting_approval', plan_step: null, step_id: null, updated_at: new Date().toISOString() },
       progress: null,
     });
     const v = render(<RunDetailPage id={ID} />);
@@ -271,5 +297,123 @@ describe('RunDetailPage', () => {
     await act(async () => fireEvent.click(firstButton(/rerun/i) as HTMLButtonElement));
     expect(posts).toContain(`/api/runs/${ID}/rerun`);
     expect(window.location.hash).toBe('#/run/20261031-130000-ffff');
+  });
+
+  const awaitingRun: RunDetail = {
+    ...base,
+    display_status: 'awaiting_approval',
+    status: { phase: 'awaiting_approval', plan_step: null, step_id: null, updated_at: new Date().toISOString() },
+    progress: null,
+  };
+  const button = (name: string) => [...document.querySelectorAll('button')].find((b) => b.textContent === name) as HTMLButtonElement;
+
+  it('cancel asks first, then stays in "Cancelling…" until the run ends', async () => {
+    const posts = stubApi(base);
+    const v = render(<RunDetailPage id={ID} />);
+    await waitFor(() => expect(one(v.container, 'live-progress')).toBeTruthy());
+    fireEvent.click(button('Cancel'));
+    expect(posts).toEqual([]);
+    fireEvent.click(button('Keep running'));
+    expect(v.queryByTestId('confirm-action')).toBeNull();
+    fireEvent.click(button('Cancel'));
+    await act(async () => fireEvent.click(v.getByTestId('confirm-action')));
+    expect(posts).toEqual([`/api/runs/${ID}/cancel`]);
+    expect(button('Cancelling…').disabled).toBe(true);
+  });
+
+  it('reject asks first; the approval time limit is shown', async () => {
+    const posts = stubApi({ ...awaitingRun, spec: { approval_timeout_s: 600 } });
+    const v = render(<RunDetailPage id={ID} />);
+    await waitFor(() => expect(one(v.container, 'plan-panel')).toBeTruthy());
+    expect(v.container.textContent).toMatch(/Time left: (9m \d\ds|10m 00s)/);
+    expect(v.queryByText('Browser feed')).toBeNull();
+    fireEvent.click(button('Reject plan'));
+    expect(posts).toEqual([]);
+    await act(async () => fireEvent.click(v.getByTestId('confirm-action')));
+    expect(posts).toEqual([`/api/runs/${ID}/reject`]);
+  });
+
+  it('plan edits survive leaving the page and can be reset', async () => {
+    stubApi(awaitingRun);
+    const first = render(<RunDetailPage id={ID} />);
+    await waitFor(() => expect(one(first.container, 'plan-panel')).toBeTruthy());
+    fireEvent.click(first.getByLabelText('remove p1'));
+    first.unmount();
+    const v = render(<RunDetailPage id={ID} />);
+    await waitFor(() => expect(v.getByText(/1 change to the agent/)).toBeTruthy());
+    expect((v.getByLabelText('p1 intent') as HTMLTextAreaElement).value).toBe('Publish post');
+    fireEvent.click(v.getByText('Reset to original'));
+    expect((v.getByLabelText('p1 intent') as HTMLTextAreaElement).value).toBe('Sign in');
+  });
+
+  it('a run that ended without run.json is shown as ended, with the reason', async () => {
+    stubApi({
+      ...base,
+      display_status: 'ERROR',
+      terminal: true,
+      runner_state: 'exited',
+      runner_error: 'The orchestrator was killed.',
+      runner_exit_code: 137,
+    });
+    const v = render(<RunDetailPage id={ID} />);
+    await waitFor(() => expect(one(v.container, 'ended-panel').textContent).toContain('The orchestrator was killed.'));
+    expect(one(v.container, 'phase').textContent).toBe('error');
+    expect(one(v.container, 'link-state').textContent).toBe('Finished');
+    expect(v.queryByTestId('live-progress')).toBeNull();
+    expect(button('Cancel').disabled).toBe(true);
+    expect(FakeEventSource.all.at(-1)?.readyState).toBe(FakeEventSource.CLOSED);
+    expect(document.title).toBe('ERROR · UI e2e blog · Flight Recorder');
+  });
+
+  it('a synthetic SSE done ends the run even before the detail API says so', async () => {
+    stubApi(base);
+    const v = render(<RunDetailPage id={ID} />);
+    await waitFor(() => expect(one(v.container, 'live-progress')).toBeTruthy());
+    act(() => FakeEventSource.all.at(-1)?.emit('done', { status: 'CANCELLED', error: null, exit_code: null, synthetic: true }));
+    await waitFor(() => expect(one(v.container, 'phase').textContent).toBe('cancelled'));
+    expect(one(v.container, 'ended-panel')).toBeTruthy();
+  });
+
+  it('an unknown run says so instead of pretending to be live', async () => {
+    vi.stubGlobal('fetch', async () => json({ error: 'unknown run' }, 404));
+    const v = render(<RunDetailPage id={ID} />);
+    await waitFor(() => expect(v.getByText('Run not found')).toBeTruthy());
+    expect(firstButton(/cancel|rerun/i)).toBeUndefined();
+  });
+
+  it('reopens a stream that died for good, and a fresher poll outranks the old stream', async () => {
+    const live = { ...base };
+    stubApi(live);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const v = render(<RunDetailPage id={ID} />);
+    await waitFor(() => expect(one(v.container, 'live-progress')).toBeTruthy());
+    const es = FakeEventSource.all.at(-1) as FakeEventSource;
+    act(() => {
+      es.onopen?.();
+      es.emit('status', base.status);
+    });
+    expect(one(v.container, 'link-state').textContent).toBe('Live');
+    const opened = FakeEventSource.all.length;
+    act(() => {
+      es.readyState = FakeEventSource.CLOSED;
+      es.onerror?.();
+    });
+    expect(one(v.container, 'link-state').textContent).toBe('Reconnecting…');
+    Object.assign(live, { status: { ...awaitingRun.status, updated_at: '2026-10-31T12:00:30Z' } });
+    await act(async () => vi.advanceTimersByTimeAsync(4500));
+    expect(FakeEventSource.all.length).toBe(opened + 1);
+    expect(one(v.container, 'phase').textContent).toBe('awaiting approval');
+    expect(button('Approve plan')).toBeTruthy();
+  });
+
+  it('stops polling once a finished run has settled', async () => {
+    stubApi(terminal);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const v = render(<RunDetailPage id={ID} />);
+    await waitFor(() => expect(one(v.container, 'verdict')).toBeTruthy());
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    const calls = vi.mocked(fetch).mock.calls.length;
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(vi.mocked(fetch).mock.calls.length).toBe(calls);
   });
 });

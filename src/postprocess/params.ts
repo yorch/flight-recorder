@@ -10,6 +10,7 @@ export const PARAMS = {
   ZOOM_MAX: 2.0,
   ZOOM_CONTEXT: 3,
   ZOOM_MERGE_GAP: 1.0,
+  ZOOM_MERGE_MIN: 1.5,
   DEFAULT_TARGET: { width: 480, height: 270 },
   ACTIVE_MAX: 4.0,
   ACTIVE_KEEP: 1.5,

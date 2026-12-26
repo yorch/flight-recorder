@@ -40,22 +40,33 @@ DOWN_DONE=0
 cleanup() {
   [ "$DOWN_DONE" -eq 1 ] && return 0
   DOWN_DONE=1
+  trap '' INT TERM HUP # a second Ctrl-C must not interrupt the teardown
   # shellcheck disable=SC2086
   docker compose $FILES -p "$PROJECT" down -v >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+# dash does not run the EXIT trap when a signal kills it, so turn signals into exits.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 rc=0
 # shellcheck disable=SC2086
 docker compose $FILES -p "$PROJECT" up --build -d || rc=$?
 # --exit-code-from implies abort-on-any-exit, which would kill the browser before a
 # fast-failing orchestrator (or a fast-failing proxy) can report a clean exit code.
-# shellcheck disable=SC2086
-ORCH_CID="$(docker compose $FILES -p "$PROJECT" ps -q orchestrator 2>/dev/null || true)"
-if [ -n "$ORCH_CID" ]; then
-  rc="$(docker wait "$ORCH_CID" 2>/dev/null || echo "$rc")"
-elif [ "$rc" -eq 0 ]; then
+if [ "$rc" -eq 0 ]; then
+  # -a: an orchestrator that already exited must still report its own exit code.
+  # shellcheck disable=SC2086
+  ORCH_CID="$(docker compose $FILES -p "$PROJECT" ps -a -q orchestrator 2>/dev/null || true)"
   rc=1
+  if [ -n "$ORCH_CID" ]; then
+    # In the background, because the shell runs signal traps only between foreground commands.
+    docker wait "$ORCH_CID" >/dev/null 2>&1 &
+    wait "$!" || true
+    state="$(docker inspect -f '{{.State.Status}}:{{.State.ExitCode}}' "$ORCH_CID" 2>/dev/null || true)"
+    case "$state" in exited:*) rc=${state#exited:} ;; esac
+  fi
 fi
 
 # A failed run is only diagnosable if the containers' stderr survives: `cleanup`

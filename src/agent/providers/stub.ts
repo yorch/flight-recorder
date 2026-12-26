@@ -1,7 +1,9 @@
 import fs from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { Size } from '../../events.ts';
+import { raceAbort } from '../abort.ts';
 import type { AgentAction } from '../actions.ts';
-import type { ModelClient, ModelReply, NextInput, StructuredInput } from '../contract.ts';
+import type { CallOptions, ModelClient, ModelReply, NextInput, StructuredInput } from '../contract.ts';
 import { resizedSize, TIER_HIGH, TIER_STANDARD } from './anthropic.ts';
 import { imageSizeOpenAI } from './openai.ts';
 
@@ -96,11 +98,11 @@ export class StubClient implements ModelClient {
     throw new Error(`stub: no response for structured call '${input.name}'`);
   }
 
-  async next(_input: NextInput): Promise<ModelReply> {
+  async next(_input: NextInput, opts: CallOptions = {}): Promise<ModelReply> {
     const turns = this.script.turns;
     const turn: StubTurn = turns.length ? turns[Math.min(this.i, turns.length - 1)] : { action: DONE };
     this.i += 1;
-    if (turn.sleep_ms) await new Promise((r) => setTimeout(r, turn.sleep_ms));
+    if (turn.sleep_ms) await raceAbort(sleep(turn.sleep_ms), opts.signal);
     let action = turn.action as Record<string, unknown>;
     if (action.kind !== 'done' && !('plan_step' in action)) action = { ...action, plan_step: null };
     if ((action.kind as string).startsWith('assert_') && !('criterion' in action)) action = { ...action, criterion: null };

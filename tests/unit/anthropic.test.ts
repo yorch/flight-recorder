@@ -49,9 +49,12 @@ describe('tierFor', () => {
   it('selects high for claude >= 4.7', () => {
     assert.equal(tierFor('claude-opus-4-7-20260101', ''), TIER_HIGH);
     assert.equal(tierFor('claude-sonnet-5-0', ''), TIER_HIGH);
+    assert.equal(tierFor('claude-opus-5', ''), TIER_HIGH);
+    assert.equal(tierFor('claude-opus-5-20260901', ''), TIER_HIGH);
   });
   it('standard for older and non-claude ids', () => {
     assert.equal(tierFor('claude-opus-4-5', ''), TIER_STANDARD);
+    assert.equal(tierFor('claude-sonnet-4-20250514', ''), TIER_STANDARD);
     assert.equal(tierFor('claude-3-7-sonnet-20250219', ''), TIER_STANDARD);
     assert.equal(tierFor('gpt-5', ''), TIER_STANDARD);
   });
@@ -99,7 +102,7 @@ describe('AnthropicClient.next', () => {
     assert.equal((reply.raw as { action: { kind: string } }).action.kind, 'CLICK');
   });
 
-  it('throws on API error and on missing text block', async () => {
+  it('throws on API error; a missing text block is an unusable reply', async () => {
     const bad = new AnthropicClient({
       model: 'claude-opus-4-7',
       secretsDir: dir,
@@ -120,16 +123,14 @@ describe('AnthropicClient.next', () => {
       secretsDir: dir,
       fetchFn: (async () => new Response(JSON.stringify({ content: [] }), { status: 200 })) as typeof fetch,
     });
-    await assert.rejects(
-      () =>
-        empty.next({
-          spec: { name: 't', start_url: '', goal: 'g', allowed_origins: [] } as never,
-          observation: {} as never,
-          history: [],
-          schema: {},
-        }),
-      /no text content block/,
-    );
+    const reply = await empty.next({
+      spec: { name: 't', start_url: '', goal: 'g', allowed_origins: [] } as never,
+      observation: {} as never,
+      history: [],
+      schema: {},
+    });
+    assert.equal(reply.raw, null);
+    assert.match(must(reply.error), /no text/);
   });
 
   it('imageSize applies the tier', () => {

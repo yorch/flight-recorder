@@ -1,11 +1,7 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import type { Size } from '../../events.ts';
-import type { ModelClient, ModelReply, NextInput, StructuredInput } from '../contract.ts';
-import { buildUserText, systemPromptFor } from '../prompt.ts';
+import type { CallOptions, StructuredInput } from '../contract.ts';
+import { type Completion, ProviderClient, type ProviderOptions } from './client.ts';
 import { postJson } from './http.ts';
-
-type FetchFn = typeof fetch;
 
 const MAX_DIM = 6000;
 const MAX_PATCHES = 10_000;
@@ -38,28 +34,20 @@ export function imageSizeOpenAI(width: number, height: number): Size {
 interface OpenAIResponse {
   output?: { type?: string; content?: { type: string; text?: string; refusal?: string }[] }[];
   output_text?: string;
+  status?: string;
   usage?: { input_tokens?: number; output_tokens?: number };
 }
 
-export class OpenAIClient implements ModelClient {
-  readonly id: string;
-  private readonly key: string;
-  private readonly model: string;
-  private readonly fetchFn: FetchFn;
-
-  constructor(opts: { model: string; secretsDir?: string; fetchFn?: FetchFn }) {
-    this.model = opts.model;
-    this.id = `openai/${opts.model}`;
-    const dir = opts.secretsDir ?? process.env.SECRETS_DIR ?? '/run/secrets';
-    this.key = fs.readFileSync(path.join(dir, 'OPENAI_API_KEY'), 'utf8').trim();
-    this.fetchFn = opts.fetchFn ?? fetch;
+export class OpenAIClient extends ProviderClient {
+  constructor(opts: ProviderOptions) {
+    super('openai', 'OPENAI_API_KEY', opts);
   }
 
   imageSize(screen: Size): Size {
     return imageSizeOpenAI(screen.width, screen.height);
   }
 
-  async structured(input: StructuredInput): Promise<ModelReply> {
+  protected async complete(input: StructuredInput, opts: CallOptions): Promise<Completion> {
     const content: unknown[] = input.parts.map((p) =>
       p.type === 'image'
         ? { type: 'input_image', image_url: `data:image/png;base64,${p.png.toString('base64')}`, detail: 'original' }
@@ -76,28 +64,15 @@ export class OpenAIClient implements ModelClient {
       'https://api.openai.com/v1/responses',
       { Authorization: `Bearer ${this.key}` },
       body,
+      { signal: opts.signal },
     );
-    let answer: string | undefined;
-    for (const item of data.output ?? []) {
-      for (const c of item.content ?? []) {
-        if (c.type === 'output_text' && c.text) answer ??= c.text;
-        if (c.type === 'refusal') {
-          answer ??= JSON.stringify({ action: { kind: 'done', status: 'FAILED', summary: `Model refusal: ${c.refusal ?? ''}` } });
-        }
-      }
-    }
-    answer ??= data.output_text;
-    if (!answer) throw new Error('OpenAI response had no output text');
+    const parts = (data.output ?? []).flatMap((item) => item.content ?? []);
+    const refusal = parts.find((c) => c.type === 'refusal');
     return {
-      raw: JSON.parse(answer),
-      usage: { input_tokens: data.usage?.input_tokens ?? 0, output_tokens: data.usage?.output_tokens ?? 0 },
+      text: parts.find((c) => c.type === 'output_text' && c.text)?.text ?? data.output_text,
+      refusal: refusal && (refusal.refusal ?? ''),
+      truncated: data.status === 'incomplete',
+      usage: data.usage,
     };
-  }
-
-  async next(input: NextInput): Promise<ModelReply> {
-    const parts: StructuredInput['parts'] = [];
-    if (input.observation.screenshot) parts.push({ type: 'image', png: input.observation.screenshot.png });
-    parts.push({ type: 'text', text: buildUserText(input) });
-    return this.structured({ system: systemPromptFor(input.observation, input.plan), parts, schema: input.schema, name: 'agent_turn' });
   }
 }

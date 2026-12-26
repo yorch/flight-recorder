@@ -58,6 +58,9 @@ export function parseMultipart(body: Buffer, contentType: string, limits: Multip
     }
     const clean = sanitizeFilename(filename);
     if (!clean) throw new MultipartError(`unusable upload filename '${filename}'`);
+    // Case-insensitive: the request dir may live on a case-insensitive filesystem.
+    const clash = out.files.find((f) => f.filename.toLowerCase() === clean.toLowerCase());
+    if (clash) throw new MultipartError(`two uploads are both named '${clean}' once sanitised; rename one of them`);
     if (out.files.length >= limits.maxFiles) throw new MultipartError(`too many files (max ${limits.maxFiles})`);
     if (content.length > limits.maxFileBytes) throw new MultipartError(`file '${clean}' exceeds ${limits.maxFileBytes} bytes`);
     out.files.push({ field: name, filename: clean, data: content });

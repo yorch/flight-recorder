@@ -1,7 +1,7 @@
 import { cleanup, render } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Report } from '../lib/api.ts';
-import { VerdictPanel, verdictStats } from './ReportPanel.tsx';
+import { CriteriaPanel, EndedPanel, VerdictPanel, verdictStats } from './ReportPanel.tsx';
 
 const report = {
   run_id: 'r',
@@ -32,7 +32,7 @@ afterEach(cleanup);
 
 describe('VerdictPanel', () => {
   it('counts criteria, assertions and issues by severity', () => {
-    expect(verdictStats(report)).toEqual({ met: 2, criteria: 3, sev: { high: 1, medium: 0, low: 1 }, assertions: 2, assertionsPassed: 1 });
+    expect(verdictStats(report)).toEqual({ met: 1, criteria: 3, sev: { high: 1, medium: 0, low: 1 }, assertions: 2, assertionsPassed: 1 });
   });
 
   it('renders the verdict with escaped conclusions', () => {
@@ -52,5 +52,24 @@ describe('VerdictPanel', () => {
     expect(v.getByText('cancelled by user')).toBeTruthy();
     expect(v.queryByTestId('verdict')).toBeNull();
     expect(render(<VerdictPanel runId="r" report={null} run={null} />).container.innerHTML).toBe('');
+  });
+});
+
+describe('CriteriaPanel', () => {
+  it('never presents an unproven MET as met', () => {
+    const v = render(<CriteriaPanel runId="r" report={report} />);
+    const tag = v.getByTestId('criteria-table').querySelectorAll('tbody tr')[2]?.querySelector('.tag');
+    expect(tag?.textContent).toBe('UNVERIFIED (evaluator: MET)');
+    expect(tag?.getAttribute('data-tone')).toBe('warn');
+  });
+});
+
+describe('EndedPanel', () => {
+  it('shows the exit code, the error and the log tail', () => {
+    const v = render(<EndedPanel end={{ status: 'ERROR', error: 'compose up failed', exit_code: 125, log_tail: 'daemon: port in use' }} />);
+    expect(v.getByText('exit code 125')).toBeTruthy();
+    expect(v.getByText('compose up failed')).toBeTruthy();
+    expect(v.getByText('daemon: port in use')).toBeTruthy();
+    expect(v.getByTestId('ended-panel').getAttribute('data-tone')).toBe('bad');
   });
 });

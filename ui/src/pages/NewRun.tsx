@@ -1,31 +1,40 @@
 import { type FormEvent, type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from 'react';
 import { Banner } from '../components/Panel.tsx';
-import { apiGet, apiPostForm } from '../lib/api.ts';
+import { apiPostForm, errorText } from '../lib/api.ts';
+import { readDraft, writeDraft } from '../lib/draft.ts';
+import { useMounted, usePageTitle, useResource } from '../lib/hooks.ts';
+import {
+  emptyForm,
+  FIELDS,
+  type FieldErrors,
+  INPUT_TYPES,
+  isDirty,
+  isStub,
+  MAX_FILE_BYTES,
+  MAX_FILES,
+  type NetworkPreset,
+  originOf,
+  type RunFormState,
+  splitList,
+  toFormData,
+  validateForm,
+} from '../lib/newRun.ts';
 import { nav } from '../lib/router.ts';
+import { fmtBytes } from '../lib/status.ts';
 
-const INPUT_TYPES = ['password', 'email', 'text'] as const;
-
-const NETWORK_HINTS = {
-  limited: 'The browser reaches only the start URL and the allowed origins/hosts, through the proxy.',
-  full: 'Every site is reachable, still only through the proxy. Nothing bypasses it.',
-  offline: 'No browser egress at all. Every request is denied at the proxy.',
-} as const;
-type NetworkPreset = keyof typeof NETWORK_HINTS;
-const NETWORK_LABEL: Record<NetworkPreset, string> = { limited: 'Limited', full: 'Full', offline: 'Offline' };
-
-interface CredSel {
-  name: string;
-  enabled: boolean;
-  input_types: Set<string>;
-}
-
-const originOf = (url: string): string => {
-  try {
-    return new URL(url).origin;
-  } catch {
-    return '';
-  }
+const NETWORK_HINTS: Record<NetworkPreset, string> = {
+  limited: 'The browser reaches only the start URL and the allowed origins and hosts, through the proxy.',
+  full: 'Every public site is reachable through the proxy. Private and local addresses stay blocked unless you list them below.',
+  offline: 'The browser reaches nothing. Every request is blocked at the proxy.',
 };
+const NETWORK_LABEL: Record<NetworkPreset, string> = { limited: 'Limited', full: 'Full', offline: 'Offline' };
+const DRAFT = 'new-run';
+
+interface Draft {
+  form: RunFormState;
+  /** Files cannot be stored; their names are kept so the form can ask for them again. */
+  files: string[];
+}
 
 function Section({ n, title, hint, children }: { n: string; title: string; hint: string; children: ReactNode }) {
   return (
@@ -49,78 +58,96 @@ function Pre({ k, v, tone }: { k: string; v: ReactNode; tone?: string }) {
   );
 }
 
+function LoadError({ what, error, retry }: { what: string; error: string; retry: () => void }) {
+  return (
+    <p className="field-error" role="alert">
+      Could not load the {what}. {error}{' '}
+      <button type="button" className="link-btn" onClick={retry}>
+        Retry
+      </button>
+    </p>
+  );
+}
+
 /** §16.3 new-run form → multipart POST /api/runs (§16.2), with a live preflight summary. */
 export function NewRun() {
-  const [title, setTitle] = useState('');
-  const [instructions, setInstructions] = useState('');
-  const [startUrl, setStartUrl] = useState('');
-  const [model, setModel] = useState('');
-  const [models, setModels] = useState<string[]>([]);
-  const [creds, setCreds] = useState<CredSel[]>([]);
-  const [hosts, setHosts] = useState('');
-  const [origins, setOrigins] = useState('');
-  const [maxSteps, setMaxSteps] = useState('');
-  const [timeoutS, setTimeoutS] = useState('');
-  const [network, setNetwork] = useState<NetworkPreset>('limited');
-  const [reviewPlan, setReviewPlan] = useState(false);
-  const [stubScript, setStubScript] = useState('');
-  const [files, setFiles] = useState<FileList | null>(null);
+  usePageTitle('New run');
+  const [restored] = useState(() => readDraft<Draft>(DRAFT));
+  const [f, setF] = useState<RunFormState>(() => ({ ...emptyForm(), ...restored?.form }));
+  const [files, setFiles] = useState<File[]>([]);
+  const [lostFiles, setLostFiles] = useState(restored?.files ?? []);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const form = useRef<HTMLFormElement | null>(null);
+  const submitted = useRef(false);
+  const mounted = useMounted();
+  const models = useResource<{ models: string[] }>('/api/models');
+  const secrets = useResource<{ secrets: string[] }>('/api/secrets');
+
+  const set = (patch: Partial<RunFormState>) => setF((cur) => ({ ...cur, ...patch }));
+  /** Clears a field's error as soon as it is edited; the next submit checks again. */
+  const edit = (id: (typeof FIELDS)[number], patch: Partial<RunFormState>) => {
+    set(patch);
+    setErrors(({ [id]: _, ...rest }) => rest);
+  };
+
+  const modelList = models.data?.models ?? [];
+  // A restored model may be gone (key removed). Without a choice, the first real model is preselected; `stub` only when no key exists.
+  const model = modelList.includes(f.model) ? f.model : (modelList.find((m) => !isStub(m)) ?? modelList[0] ?? '');
+  const values = { ...f, model };
+  const secretNames = secrets.data?.secrets ?? [];
+  const creds = Object.fromEntries(Object.entries(f.creds).filter(([name]) => secretNames.includes(name)));
+  const stub = isStub(model);
+  const dirty = isDirty(f) || files.length > 0;
 
   useEffect(() => {
-    void apiGet<{ models: string[] }>('/api/models')
-      .then((m) => {
-        setModels(m.models);
-        setModel((cur) => cur || (m.models.includes('stub') ? 'stub' : (m.models[0] ?? '')));
-      })
-      .catch((err: Error) => setError(err.message));
-    void apiGet<{ secrets: string[] }>('/api/secrets')
-      .then((s) => setCreds(s.secrets.map((name) => ({ name, enabled: false, input_types: new Set<string>() }))))
-      .catch((err: Error) => setError(err.message));
-  }, []);
+    if (submitted.current) return;
+    const names = [...lostFiles, ...files.map((x) => x.name)];
+    writeDraft(DRAFT, isDirty(f) || names.length ? { form: f, files: names } : null);
+  }, [f, files, lostFiles]);
 
-  const isStub = model === 'stub' || model.startsWith('stub/');
+  const addFiles = (list: FileList | null) => {
+    const added = [...(list ?? [])];
+    const names = new Set(added.map((x) => x.name));
+    const next = [...files.filter((x) => !names.has(x.name)), ...added];
+    setFiles(next);
+    setLostFiles((l) => l.filter((n) => !names.has(n)));
+    checkFiles(next);
+  };
+  const checkFiles = (next: File[]) => {
+    const problem = validateForm(values, next)['f-assets'];
+    setErrors(({ 'f-assets': _, ...rest }) => (problem ? { ...rest, 'f-assets': problem } : rest));
+  };
 
-  const setCred = (i: number, patch: Partial<CredSel>) => setCreds((cs) => cs.map((c, j) => (j === i ? { ...c, ...patch } : c)));
+  const clear = () => {
+    setF(emptyForm());
+    setFiles([]);
+    setLostFiles([]);
+    setErrors({});
+    setSubmitError(null);
+    document.getElementById('f-title')?.focus();
+  };
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    setError(null);
-    if (!instructions.trim()) {
-      setError('Describe the test goal before starting a run.');
+    if (busy) return;
+    setSubmitError(null);
+    const found = validateForm(values, files);
+    setErrors(found);
+    const first = FIELDS.find((id) => found[id]);
+    if (first) {
+      document.getElementById(first)?.focus();
       return;
-    }
-    if (isStub && stubScript.trim()) {
-      try {
-        JSON.parse(stubScript);
-      } catch {
-        setError('Stub script must be valid JSON.');
-        return;
-      }
     }
     setBusy(true);
     try {
-      const fd = new FormData();
-      if (title.trim()) fd.set('title', title.trim());
-      fd.set('instructions', instructions);
-      fd.set('start_url', startUrl);
-      fd.set('model', model);
-      if (hosts.trim()) fd.set('allowed_hosts', hosts.trim());
-      if (origins.trim()) fd.set('allowed_origins', origins.trim());
-      if (maxSteps.trim()) fd.set('max_steps', maxSteps.trim());
-      if (timeoutS.trim()) fd.set('timeout_s', timeoutS.trim());
-      if (reviewPlan) fd.set('review_plan', 'true');
-      fd.set('network', network);
-      const chosen = creds.filter((c) => c.enabled);
-      if (chosen.length) fd.set('credentials', JSON.stringify(chosen.map((c) => ({ name: c.name, input_types: [...c.input_types] }))));
-      if (isStub && stubScript.trim()) fd.set('stub_script', stubScript);
-      if (files) for (const f of files) fd.append('assets', f, f.name);
-      const res = await apiPostForm<{ run_id: string }>('/api/runs', fd);
-      nav(`/run/${res.run_id}`);
+      const res = await apiPostForm<{ run_id: string }>('/api/runs', toFormData(values, creds, files));
+      submitted.current = true;
+      writeDraft(DRAFT, null);
+      if (mounted.current) nav(`/run/${res.run_id}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setSubmitError(errorText(err));
       setBusy(false);
     }
   };
@@ -133,40 +160,58 @@ export function NewRun() {
     }
   };
 
-  const missingTypes = creds.filter((c) => c.enabled && c.input_types.size === 0).map((c) => c.name);
-  const chosenCreds = creds.filter((c) => c.enabled);
-  const startOrigin = originOf(startUrl);
-  const extraHosts = hosts.split(',').filter((h) => h.trim()).length;
-  const extraOrigins = origins.split(',').filter((o) => o.trim()).length;
+  const chosenCreds = Object.entries(creds);
+  const missingTypes = chosenCreds.filter(([, types]) => types.length === 0).map(([name]) => name);
+  const startOrigin = originOf(f.startUrl);
+  const extraHosts = splitList(f.hosts).length;
+  const extraOrigins = splitList(f.origins).length;
+  const allowlist = {
+    limited: `start + ${extraOrigins} origin(s) + ${extraHosts} host(s)`,
+    full: `all public sites${extraOrigins + extraHosts ? ` + ${extraOrigins + extraHosts} listed` : ''}`,
+    offline: 'n/a',
+  }[f.network];
+  const problems = Object.values(errors);
+
+  /** aria wiring of a field with its error (and hint, if any). */
+  const aria = (id: (typeof FIELDS)[number], hintId?: string) => ({
+    id,
+    'aria-invalid': errors[id] ? true : undefined,
+    'aria-describedby': [errors[id] && `${id}-error`, hintId].filter(Boolean).join(' ') || undefined,
+  });
+  const fieldError = (id: (typeof FIELDS)[number]) =>
+    errors[id] && (
+      <p id={`${id}-error`} className="field-error">
+        {errors[id]}
+      </p>
+    );
 
   return (
     <div className="page">
       <header className="page-head">
         <div>
           <p className="eyebrow">Mission brief</p>
-          <h1>New run</h1>
+          <h1 tabIndex={-1}>New run</h1>
           <p className="lede">Describe the goal. The agent plans, drives a sandboxed browser, and the harness decides the verdict.</p>
         </div>
       </header>
-      {error && <Banner tone="bad">{error}</Banner>}
       <div className="brief">
-        <form ref={form} onSubmit={submit} onKeyDown={onKey} className="brief-form">
+        <form ref={form} onSubmit={submit} onKeyDown={onKey} className="brief-form" noValidate>
           <Section n="01" title="Test goal" hint="Be specific about the actions and what a successful result looks like.">
             <div className="field">
               <label htmlFor="f-title">Title</label>
-              <input id="f-title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="short label (optional)" />
+              <input id="f-title" value={f.title} onChange={(e) => set({ title: e.target.value })} placeholder="short label (optional)" />
             </div>
             <div className="field">
               <label htmlFor="f-instructions">Instructions</label>
               <textarea
-                id="f-instructions"
-                aria-describedby="instructions-hint"
+                {...aria('f-instructions', 'instructions-hint')}
                 required
                 rows={6}
-                value={instructions}
-                onChange={(e) => setInstructions(e.target.value)}
+                value={f.instructions}
+                onChange={(e) => edit('f-instructions', { instructions: e.target.value })}
                 placeholder="What the agent should do and verify"
               />
+              {fieldError('f-instructions')}
               <p id="instructions-hint" className="hint">
                 Include the workflow, expected results, and any conditions the agent should verify.
               </p>
@@ -175,172 +220,245 @@ export function NewRun() {
               <div className="field">
                 <label htmlFor="f-start">Start URL</label>
                 <input
-                  id="f-start"
+                  {...aria('f-start')}
                   required
                   type="url"
                   className="mono"
-                  value={startUrl}
-                  onChange={(e) => setStartUrl(e.target.value)}
+                  value={f.startUrl}
+                  onChange={(e) => edit('f-start', { startUrl: e.target.value })}
                   placeholder="https://…"
                 />
+                {fieldError('f-start')}
               </div>
               <div className="field">
                 <label htmlFor="f-model">Model</label>
-                <select id="f-model" required className="mono" value={model} onChange={(e) => setModel(e.target.value)}>
-                  {models.map((m) => (
+                <select
+                  {...aria('f-model')}
+                  required
+                  className="mono"
+                  disabled={!models.data}
+                  value={model}
+                  onChange={(e) => edit('f-model', { model: e.target.value })}
+                >
+                  {modelList.map((m) => (
                     <option key={m} value={m}>
-                      {m}
+                      {m === 'stub' ? 'stub (test only, no AI)' : m}
                     </option>
                   ))}
-                  {models.length === 0 && <option value={model || 'stub'}>{model || 'stub'}</option>}
+                  {!models.data && <option value="">{models.error ? 'Not available' : 'Loading models…'}</option>}
                 </select>
+                {models.error && !models.data && <LoadError what="models" error={models.error} retry={models.retry} />}
+                {fieldError('f-model')}
               </div>
             </div>
-            {isStub && (
+            {stub && (
               <div className="field">
                 <label htmlFor="f-stub">Stub script (JSON)</label>
                 <textarea
-                  id="f-stub"
+                  {...aria('f-stub')}
                   rows={6}
-                  className="mono code"
-                  value={stubScript}
-                  onChange={(e) => setStubScript(e.target.value)}
+                  className="mono"
+                  value={f.stubScript}
+                  onChange={(e) => edit('f-stub', { stubScript: e.target.value })}
                   placeholder='{"turns":[…]}; empty uses a trivial done script'
                 />
+                {fieldError('f-stub')}
               </div>
             )}
           </Section>
 
           <Section n="02" title="Access" hint="Credentials are bound to input types: the agent can only type a secret into those fields.">
-            {creds.length === 0 ? (
+            {secrets.error && !secrets.data ? (
+              <LoadError what="credentials" error={secrets.error} retry={secrets.retry} />
+            ) : !secrets.data ? (
+              <p className="hint">Loading credentials…</p>
+            ) : secretNames.length === 0 ? (
               <p className="hint">No credentials in ./secrets.</p>
             ) : (
-              <table className="cred-matrix" aria-label="Credentials">
-                <thead>
-                  <tr>
-                    <th>Secret</th>
-                    {INPUT_TYPES.map((t) => (
-                      <th key={t}>{t}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {creds.map((c, i) => (
-                    <tr key={c.name} className={c.enabled ? 'on' : ''}>
-                      <td>
-                        <label className="check mono">
-                          <input
-                            type="checkbox"
-                            data-cred={c.name}
-                            checked={c.enabled}
-                            onChange={(e) => setCred(i, { enabled: e.target.checked })}
-                          />
-                          {c.name}
-                        </label>
-                      </td>
+              <div className="table-wrap cred-wrap">
+                <table className="cred-matrix" aria-label="Credentials">
+                  <thead>
+                    <tr>
+                      <th>Secret</th>
                       {INPUT_TYPES.map((t) => (
-                        <td key={t}>
-                          <input
-                            type="checkbox"
-                            aria-label={`${c.name} may fill ${t} fields`}
-                            data-cred={`${c.name}:${t}`}
-                            disabled={!c.enabled}
-                            checked={c.input_types.has(t)}
-                            onChange={(e) => {
-                              const s = new Set(c.input_types);
-                              if (e.target.checked) s.add(t);
-                              else s.delete(t);
-                              setCred(i, { input_types: s });
-                            }}
-                          />
-                        </td>
+                        <th key={t}>{t}</th>
                       ))}
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {secretNames.map((name) => {
+                      const types = creds[name];
+                      return (
+                        <tr key={name} className={types ? 'on' : ''}>
+                          <td>
+                            <label className="check mono">
+                              <input
+                                type="checkbox"
+                                data-cred={name}
+                                checked={types !== undefined}
+                                onChange={(e) => {
+                                  const { [name]: _, ...rest } = f.creds;
+                                  set({ creds: e.target.checked ? { ...rest, [name]: [] } : rest });
+                                }}
+                              />
+                              {name}
+                            </label>
+                          </td>
+                          {INPUT_TYPES.map((t) => (
+                            <td key={t}>
+                              <input
+                                type="checkbox"
+                                aria-label={`${name} may fill ${t} fields`}
+                                data-cred={`${name}:${t}`}
+                                disabled={!types}
+                                checked={types?.includes(t) ?? false}
+                                onChange={(e) =>
+                                  set({
+                                    creds: {
+                                      ...f.creds,
+                                      [name]: [...(types ?? []).filter((x) => x !== t), ...(e.target.checked ? [t] : [])],
+                                    },
+                                  })
+                                }
+                              />
+                            </td>
+                          ))}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             )}
             {missingTypes.length > 0 && <p className="hint warn">Select at least one input type for: {missingTypes.join(', ')}</p>}
             <div className="field">
               <label htmlFor="f-network">Network access</label>
-              <select id="f-network" value={network} onChange={(e) => setNetwork(e.target.value as NetworkPreset)}>
-                <option value="limited">Limited: allowlist (default)</option>
-                <option value="full">Full: all sites via proxy</option>
-                <option value="offline">Offline: no browser egress</option>
+              <select id="f-network" value={f.network} onChange={(e) => set({ network: e.target.value as NetworkPreset })}>
+                <option value="limited">Limited: listed sites only (default)</option>
+                <option value="full">Full: all public sites</option>
+                <option value="offline">Offline: nothing</option>
               </select>
-              <p className="hint">{NETWORK_HINTS[network]}</p>
+              <p className="hint">{NETWORK_HINTS[f.network]}</p>
             </div>
             <div className="grid2">
               <div className="field">
                 <label htmlFor="f-hosts">Extra allowed hosts</label>
                 <input
-                  id="f-hosts"
+                  {...aria('f-hosts')}
                   className="mono"
-                  value={hosts}
-                  onChange={(e) => setHosts(e.target.value)}
+                  value={f.hosts}
+                  onChange={(e) => edit('f-hosts', { hosts: e.target.value })}
                   placeholder="host:port, host2:443"
                 />
+                {fieldError('f-hosts')}
               </div>
               <div className="field">
                 <label htmlFor="f-origins">Extra allowed origins</label>
                 <input
-                  id="f-origins"
+                  {...aria('f-origins')}
                   className="mono"
-                  value={origins}
-                  onChange={(e) => setOrigins(e.target.value)}
+                  value={f.origins}
+                  onChange={(e) => edit('f-origins', { origins: e.target.value })}
                   placeholder="https://app.example"
                 />
+                {fieldError('f-origins')}
               </div>
             </div>
           </Section>
 
           <Section n="03" title="Execution" hint="Leave budgets empty to use platform defaults. Upload any files the test needs.">
-            <div className="grid3">
+            <div className="grid2">
               <div className="field">
                 <label htmlFor="f-steps">Max steps</label>
                 <input
-                  id="f-steps"
+                  {...aria('f-steps')}
                   type="number"
                   min={1}
                   className="mono"
-                  value={maxSteps}
-                  onChange={(e) => setMaxSteps(e.target.value)}
+                  value={f.maxSteps}
+                  onChange={(e) => edit('f-steps', { maxSteps: e.target.value })}
                   placeholder="default"
                 />
+                {fieldError('f-steps')}
               </div>
               <div className="field">
                 <label htmlFor="f-timeout">Timeout (s)</label>
                 <input
-                  id="f-timeout"
+                  {...aria('f-timeout')}
                   type="number"
                   min={1}
                   className="mono"
-                  value={timeoutS}
-                  onChange={(e) => setTimeoutS(e.target.value)}
+                  value={f.timeoutS}
+                  onChange={(e) => edit('f-timeout', { timeoutS: e.target.value })}
                   placeholder="default"
                 />
-              </div>
-              <div className="field">
-                <label htmlFor="f-assets">Assets</label>
-                <input id="f-assets" type="file" multiple onChange={(e) => setFiles(e.target.files)} />
+                {fieldError('f-timeout')}
               </div>
             </div>
+            <div className="field">
+              <label htmlFor="f-assets">Files for the test</label>
+              <input
+                {...aria('f-assets', 'assets-hint')}
+                type="file"
+                multiple
+                onChange={(e) => {
+                  addFiles(e.target.files);
+                  e.target.value = ''; // the list below is the selection; allow picking the same file again
+                }}
+              />
+              {fieldError('f-assets')}
+              <p id="assets-hint" className="hint">
+                Up to {MAX_FILES} files, {fmtBytes(MAX_FILE_BYTES)} each.
+              </p>
+              {lostFiles.length > 0 && <p className="hint warn">Select these files again: {lostFiles.join(', ')}</p>}
+              {files.length > 0 && (
+                <ul className="file-list" aria-label="Selected files">
+                  {files.map((x) => (
+                    <li key={x.name}>
+                      <span className="mono wrap-any">{x.name}</span>
+                      <span className="mono cell-sub">{fmtBytes(x.size)}</span>
+                      <button
+                        type="button"
+                        className="btn ghost small"
+                        aria-label={`Remove ${x.name}`}
+                        onClick={() => {
+                          const next = files.filter((y) => y !== x);
+                          setFiles(next);
+                          checkFiles(next);
+                          document.getElementById('f-assets')?.focus();
+                        }}
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
             <label className="check gate">
-              <input id="f-review" type="checkbox" checked={reviewPlan} onChange={(e) => setReviewPlan(e.target.checked)} />
+              <input id="f-review" type="checkbox" checked={f.reviewPlan} onChange={(e) => set({ reviewPlan: e.target.checked })} />
               <span className="gate-text">
                 <strong>Review plan before executing</strong>
-                <span className="hint">The run pauses after planning until you approve or reject the plan.</span>
+                <span className="hint">
+                  The run pauses after planning until you approve or reject the plan. After 30 minutes without an answer it is cancelled.
+                </span>
               </span>
             </label>
           </Section>
 
+          {(submitError || problems.length > 0) && <Banner tone="bad">{submitError ?? problems.join(' ')}</Banner>}
           <div className="form-actions">
-            <button className="btn primary" type="submit" disabled={busy || missingTypes.length > 0}>
+            <button className="btn primary" type="submit" disabled={busy || !models.data || missingTypes.length > 0}>
               {busy ? 'Submitting…' : 'Start run'}
             </button>
             <a className="btn ghost" href="#/">
               Back to runs
             </a>
+            {dirty && (
+              <button type="button" className="btn ghost" onClick={clear}>
+                Clear form
+              </button>
+            )}
             <span className="hint">
               <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + <kbd>Enter</kbd> to start
             </span>
@@ -350,21 +468,25 @@ export function NewRun() {
         <aside className="preflight" aria-label="Preflight summary">
           <h2>Preflight</h2>
           <dl>
-            <Pre k="title" v={title.trim() || '(from plan)'} />
+            <Pre k="title" v={f.title.trim() || '(from plan)'} />
             <Pre k="model" v={model || '—'} />
-            <Pre k="start" v={startOrigin || (startUrl ? 'invalid URL' : '—')} tone={startUrl && !startOrigin ? 'bad' : undefined} />
-            <Pre k="network" v={NETWORK_LABEL[network]} tone={network === 'full' ? 'warn' : undefined} />
-            <Pre k="allowlist" v={network === 'limited' ? `start + ${extraOrigins} origin(s) + ${extraHosts} host(s)` : 'n/a'} />
+            <Pre k="start" v={startOrigin || (f.startUrl ? 'invalid URL' : '—')} tone={f.startUrl && !startOrigin ? 'bad' : undefined} />
+            <Pre k="network" v={NETWORK_LABEL[f.network]} tone={f.network === 'full' ? 'warn' : undefined} />
+            <Pre k="allowlist" v={allowlist} />
             <Pre
               k="secrets"
-              v={chosenCreds.length ? chosenCreds.map((c) => `${c.name}[${[...c.input_types].join(',') || '?'}]`).join(' ') : 'none'}
+              v={chosenCreds.length ? chosenCreds.map(([name, types]) => `${name}[${types.join(',') || '?'}]`).join(' ') : 'none'}
               tone={missingTypes.length ? 'bad' : undefined}
             />
-            <Pre k="max steps" v={maxSteps || 'default'} />
-            <Pre k="timeout" v={timeoutS ? `${timeoutS}s` : 'default'} />
-            <Pre k="assets" v={files?.length ? `${files.length} file(s)` : 'none'} />
-            <Pre k="plan gate" v={reviewPlan ? 'manual approval' : 'auto-approve'} tone={reviewPlan ? 'warn' : undefined} />
-            {isStub && <Pre k="stub" v={stubScript.trim() ? `${stubScript.length} chars` : 'trivial done'} />}
+            <Pre k="max steps" v={f.maxSteps || 'default'} />
+            <Pre k="timeout" v={f.timeoutS ? `${f.timeoutS}s` : 'default'} />
+            <Pre
+              k="files"
+              v={files.length ? files.map((x) => `${x.name} (${fmtBytes(x.size)})`).join(', ') : 'none'}
+              tone={errors['f-assets'] ? 'bad' : undefined}
+            />
+            <Pre k="plan gate" v={f.reviewPlan ? 'manual approval' : 'auto-approve'} tone={f.reviewPlan ? 'warn' : undefined} />
+            {stub && <Pre k="stub" v={f.stubScript.trim() ? `${f.stubScript.length} chars` : 'trivial done'} />}
           </dl>
           <p className="hint">
             Recorded: screen video, event timeline, screenshots, transcript and network. The harness, not the agent, decides pass/fail.

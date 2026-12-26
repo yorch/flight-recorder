@@ -1,0 +1,6 @@
+{
+  "name": "bad-origin",
+  "start_url": "http://app.test/login",
+  "goal": "x",
+  "allowed_origins": ["http://app.test\nhttp_access allow all"]
+}

@@ -7,8 +7,8 @@ const criteria = [
   { id: 'c2', description: 'post shows the image' },
 ];
 
-const passed = (criterion: string | null) => ({ criterion, passed: true });
-const failed = (criterion: string | null) => ({ criterion, passed: false });
+const passed = (criterion: string | null) => ({ criterion, passed: true, kind: 'visible' as const });
+const failed = (criterion: string | null) => ({ criterion, passed: false, kind: 'visible' as const });
 
 describe('finishNudge (§15.3)', () => {
   it('accepts when every criterion has a PASSED assertion naming it', () => {
@@ -26,6 +26,14 @@ describe('finishNudge (§15.3)', () => {
   it('a FAILED assertion does not prove its criterion', () => {
     const r = finishNudge(criteria, [passed('c1'), failed('c2')], 0);
     assert.equal(r.decision, 'nudge');
+    assert.deepEqual(
+      r.unproven.map((c) => c.id),
+      ['c2'],
+    );
+  });
+
+  it('the agent’s own assert_visual proves nothing', () => {
+    const r = finishNudge(criteria, [passed('c1'), { criterion: 'c2', passed: true, kind: 'visual' }], 0);
     assert.deepEqual(
       r.unproven.map((c) => c.id),
       ['c2'],

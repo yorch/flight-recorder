@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, apiGet } from '../lib/api.ts';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ApiError, apiGet, errorText } from '../lib/api.ts';
 import { domainOf, type NetworkEntry, type NetworkLog, normalizeNetwork, resultOf, SOURCE_NOTE, statusClass } from '../lib/network.ts';
+import { startPoll } from '../lib/poll.ts';
 import { toneOf } from '../lib/status.ts';
 import { useTableState } from '../lib/useTableState.ts';
 import { type Column, DataTable } from './DataTable.tsx';
@@ -40,23 +41,86 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+/** Click-to-copy URL. The "copied" note is local, so copying re-renders one cell, not the table. */
+function CopyUrl({ url }: { url: string }) {
+  const [copied, setCopied] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (copied === null) return;
+    const t = window.setTimeout(() => setCopied(null), 1500);
+    return () => window.clearTimeout(t);
+  }, [copied]);
+  return (
+    <button type="button" className="url-cell mono" title={`${url}\nClick to copy`} onClick={() => void copyText(url).then(setCopied)}>
+      {url || '(unknown)'}
+      {copied !== null && (
+        <span className={`copied ${copied ? '' : 'warn'}`} role="status">
+          {copied ? 'Copied' : 'Copy failed'}
+        </span>
+      )}
+    </button>
+  );
+}
+
+const COLUMNS: Column<NetworkEntry>[] = [
+  { key: 'seq', label: '#', value: (e) => e.seq, className: 'mono', searchable: false },
+  { key: 'method', label: 'Method', value: (e) => e.method, filter: 'select', className: 'mono' },
+  {
+    key: 'url',
+    label: 'URL',
+    value: (e) => e.url,
+    filter: 'text',
+    className: 'col-url',
+    render: (e) => <CopyUrl url={e.url} />,
+  },
+  { key: 'domain', label: 'Domain', value: (e) => domainOf(e.url), filter: 'select', className: 'mono small' },
+  {
+    key: 'status',
+    label: 'Status',
+    value: (e) => e.status,
+    facet: (e) => statusClass(e),
+    facetLabel: (f) => STATUS_LABEL[f] ?? f,
+    filter: 'select',
+    render: (e) => (
+      <Tag value={statusClass(e)} tone={toneOf(statusClass(e))}>
+        {e.status ?? (e.error ? 'ERR' : '—')}
+      </Tag>
+    ),
+  },
+  { key: 'type', label: 'Type', value: (e) => e.resource_type, filter: 'select', className: 'mono' },
+  {
+    key: 'ms',
+    label: 'Time',
+    value: (e) => e.ms,
+    className: 'mono num',
+    render: (e) => (e.ms === null ? '—' : `${Math.round(e.ms)} ms`),
+  },
+  {
+    key: 'result',
+    label: 'Result',
+    value: (e) => resultOf(e),
+    className: 'mono',
+    render: (e) => <span className={e.error ? 'cell-error' : 'cell-sub'}>{resultOf(e)}</span>,
+  },
+];
+
 /** Run detail: the HTTP request log (`GET /api/runs/:id/network`) as a sortable, filterable table. */
 export function NetworkPanel({
   runId,
   live,
+  active = true,
   onSummary,
 }: {
   runId: string;
   live: boolean;
+  /** The table is rendered only while its tab is shown. */
+  active?: boolean;
   /** Reports request/failure counts (tab badge). */
   onSummary?: (s: { requests: number; failed: number }) => void;
 }) {
   const [log, setLog] = useState<NetworkLog | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [missing, setMissing] = useState(false);
-  const [copied, setCopied] = useState<{ seq: number; ok: boolean } | null>(null);
   const [state, setState] = useTableState('net');
-  const copyTimer = useRef<number | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -65,79 +129,13 @@ export function NetworkPanel({
       setMissing(false);
     } catch (err) {
       if (err instanceof ApiError && err.code === 404) setMissing(true);
-      else setError(err instanceof Error ? err.message : String(err));
+      else setError(errorText(err));
     }
   }, [runId]);
 
-  useEffect(() => {
-    void load();
-    if (!live) return;
-    const iv = window.setInterval(() => void load(), 5000);
-    return () => window.clearInterval(iv);
-  }, [load, live]);
-
-  useEffect(() => () => (copyTimer.current === null ? undefined : window.clearTimeout(copyTimer.current)), []);
-
-  const copy = useCallback(async (e: NetworkEntry) => {
-    const ok = await copyText(e.url);
-    setCopied({ seq: e.seq, ok });
-    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
-    copyTimer.current = window.setTimeout(() => setCopied(null), 1500);
-  }, []);
-
-  const columns = useMemo<Column<NetworkEntry>[]>(
-    () => [
-      { key: 'seq', label: '#', value: (e) => e.seq, className: 'mono', searchable: false },
-      { key: 'method', label: 'Method', value: (e) => e.method, filter: 'select', className: 'mono' },
-      {
-        key: 'url',
-        label: 'URL',
-        value: (e) => e.url,
-        filter: 'text',
-        className: 'col-url',
-        render: (e) => (
-          <button type="button" className="url-cell mono" title={`${e.url}\nClick to copy`} onClick={() => void copy(e)}>
-            {e.url || '(unknown)'}
-            {copied?.seq === e.seq && (
-              <span className={`copied ${copied.ok ? '' : 'warn'}`} role="status">
-                {copied.ok ? 'Copied' : 'Copy failed'}
-              </span>
-            )}
-          </button>
-        ),
-      },
-      { key: 'domain', label: 'Domain', value: (e) => domainOf(e.url), filter: 'select', className: 'mono small' },
-      {
-        key: 'status',
-        label: 'Status',
-        value: (e) => e.status,
-        facet: (e) => statusClass(e),
-        facetLabel: (f) => STATUS_LABEL[f] ?? f,
-        filter: 'select',
-        render: (e) => (
-          <Tag value={statusClass(e)} tone={toneOf(statusClass(e))}>
-            {e.status ?? (e.error ? 'ERR' : '—')}
-          </Tag>
-        ),
-      },
-      { key: 'type', label: 'Type', value: (e) => e.resource_type, filter: 'select', className: 'mono' },
-      {
-        key: 'ms',
-        label: 'Time',
-        value: (e) => e.ms,
-        className: 'mono num',
-        render: (e) => (e.ms === null ? '—' : `${Math.round(e.ms)} ms`),
-      },
-      {
-        key: 'result',
-        label: 'Result',
-        value: (e) => resultOf(e),
-        className: 'mono',
-        render: (e) => <span className={e.error ? 'cell-error' : 'cell-sub'}>{resultOf(e)}</span>,
-      },
-    ],
-    [copy, copied],
-  );
+  // The tab badge needs the counts while the tab is hidden, but not as often.
+  const every = !live ? null : active ? 5000 : 15_000;
+  useEffect(() => startPoll(load, () => every), [load, every]);
 
   const note = log ? SOURCE_NOTE[log.source] : null;
   // t_ms is a wall-clock timestamp; show it relative to the first request.
@@ -173,12 +171,12 @@ export function NetworkPanel({
         <>
           {note && <Banner testId="network-source">{note}</Banner>}
           {log.truncated && <Banner tone="warn">The log was truncated; showing the first {log.entries.length} requests.</Banner>}
-          {(log.source !== 'none' || log.entries.length > 0) && (
+          {active && (log.source !== 'none' || log.entries.length > 0) && (
             <DataTable
               label="HTTP requests"
               noun="requests"
               search="Search URL, method, status…"
-              columns={columns}
+              columns={COLUMNS}
               rows={log.entries}
               rowKey={(e) => e.seq}
               state={state}

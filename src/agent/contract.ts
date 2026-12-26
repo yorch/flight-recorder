@@ -19,7 +19,18 @@ export interface StepRecord {
 
 export interface ModelReply {
   raw: unknown;
+  /** Set when the reply was unusable (cut off, not JSON); raw is then null. */
+  error?: string;
   usage: { input_tokens: number; output_tokens: number };
+}
+
+/** A harness-executed assert_* action (§6.4); see provesCriterion() for which ones count as proof. */
+export interface AssertionRecord {
+  step_id: string;
+  label: string;
+  criterion: string | null;
+  passed: boolean;
+  kind: 'visible' | 'text' | 'url' | 'visual';
 }
 
 /** One structured-output call: a system prompt, ordered content parts, and a JSON schema. */
@@ -39,9 +50,14 @@ export interface NextInput {
   planStatus?: Record<string, string>;
 }
 
+export interface CallOptions {
+  /** Cancels the request and its retry waits; the call rejects with the signal's reason. */
+  signal?: AbortSignal;
+}
+
 export interface ModelClient {
   readonly id: string;
   imageSize(screen: Size): Size;
-  structured(input: StructuredInput): Promise<ModelReply>;
-  next(input: NextInput): Promise<ModelReply>;
+  structured(input: StructuredInput, opts?: CallOptions): Promise<ModelReply>;
+  next(input: NextInput, opts?: CallOptions): Promise<ModelReply>;
 }

@@ -18,7 +18,7 @@ The harness verifies the outcome itself. It produces a condensed video with idle
 - Docker Desktop or Docker Engine with Compose v2+ (linux/amd64 or arm64)
 - Bun ≥ 1.4 as the package manager, test runner and script runner (`bun.lock` is the only lock)
 - `just` for the task recipes (optional — every recipe wraps a command you can run directly)
-- Node.js ≥ 24.12 on the host (the runtime for the orchestrator, runner, server and scripts; containers use Node 26)
+- Node.js 26 or later on the host (the runtime for the runner, server and scripts; the containers and CI use 26)
 - Model API keys as files: `secrets/ANTHROPIC_API_KEY` and/or `secrets/OPENAI_API_KEY`
 
 ## Quick Start
@@ -27,7 +27,7 @@ The harness verifies the outcome itself. It produces a condensed video with idle
 bun install
 bun run check                      # lint, typecheck, unit tests + coverage, shellcheck, hadolint
 
-sh scripts/setup-test-secrets.sh   # test credentials matching the fixture login site
+sh scripts/setup-test-secrets.sh   # fixture login credentials; keeps existing files (--force replaces)
 
 # Run the login spec against the bundled fixture site with a real model
 COMPOSE_OVERLAYS=tests/acceptance/compose.fixtures.yml \
@@ -79,7 +79,14 @@ the verdict plus the condensed video with chapters, the event timeline, the netw
 
 Two things that bite on Linux: the console container reaches the runner through
 `host.docker.internal`, so bind the daemon to the bridge gateway (`RUNNER_BIND=172.17.0.1:7071`), and without
-`FIXTURES=1` the `*.test` hosts do not resolve.
+`FIXTURES=1` the `*.test` hosts do not resolve. If your host user is not uid 1000, also start the console
+with `UI_UID=$(id -u) UI_GID=$(id -g)` so it can share `data/` and `secrets/` with the runner.
+
+The runner keeps its private state (validated request copies, logs) in `./.runner`; `RUNNER_STATE_DIR` moves
+it. Every environment variable is listed in SPEC §10.
+
+Each run has a `network` preset: `limited` (default, the spec's allowlist), `offline`, or `full`. `full` still
+blocks private, loopback, link-local and cloud-metadata addresses unless the spec lists the host.
 
 ### Exposing the console beyond localhost
 
@@ -116,7 +123,8 @@ Two workflows mirror the gates in SPEC §14.1:
 
 | Workflow | Trigger | Runs |
 |---|---|---|
-| `ci.yml` | push to `main`, every PR | lint, typecheck (root + ui), unit tests with coverage, shellcheck, hadolint |
+| `ci.yml` | push to `main`, every PR | lint, typecheck (root + ui), unit tests with coverage, UI tests, shellcheck, hadolint, docs-site build, compose config + image builds |
+| `pages.yml` | push to `main` touching the docs or site, manual | publishes the documentation site |
 | `acceptance.yml` | nightly, manual, or a PR labelled `run-acceptance` (re-runs on later pushes) | the Docker acceptance suite; the manual `live_model` input also runs a real-model smoke |
 
 The `CI` aggregate check is the required status for branch protection. Actions are pinned to commit SHAs and updated by dependabot.
@@ -137,6 +145,11 @@ SPEC §15–16 describe the next features:
 - a control-plane API with a React web UI for creating, approving and reviewing runs.
 
 These are designed and implemented; see `AGENTS.md` for the current status and `SPEC.md` for the contract.
+
+## Security
+
+The console has no login and is meant for localhost only. See [SECURITY.md](https://github.com/yorch/flight-recorder/blob/main/SECURITY.md) for the trust
+boundaries and how to report a vulnerability privately.
 
 ## License
 

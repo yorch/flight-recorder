@@ -1,11 +1,7 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import type { Size } from '../../events.ts';
-import type { ModelClient, ModelReply, NextInput, StructuredInput } from '../contract.ts';
-import { buildUserText, systemPromptFor } from '../prompt.ts';
+import type { CallOptions, StructuredInput } from '../contract.ts';
+import { type Completion, MAX_OUTPUT_TOKENS, ProviderClient, type ProviderOptions } from './client.ts';
 import { postJson } from './http.ts';
-
-type FetchFn = typeof fetch;
 
 const patches = (n: number) => Math.ceil(n / 28);
 const fits = (w: number, h: number, maxEdge: number, maxTokens: number) =>
@@ -40,14 +36,14 @@ export type ImageTier = { maxEdge: number; maxTokens: number };
 export const TIER_STANDARD: ImageTier = { maxEdge: 1568, maxTokens: 1568 };
 export const TIER_HIGH: ImageTier = { maxEdge: 2576, maxTokens: 4784 };
 
-/** high iff the model id parses as claude-<family>-<major>-<minor> with (major, minor) >= (4, 7). */
+/** high iff the model id is claude-<family>-<major>[-<minor>][-<date>] with version >= 4.7 (no minor = .0). */
 export function tierFor(modelId: string, envTier = process.env.AGENT_IMAGE_TIER): ImageTier {
   if (envTier === 'high') return TIER_HIGH;
   if (envTier === 'standard') return TIER_STANDARD;
-  const m = /^claude-[a-z]+-(\d+)-(\d+)/.exec(modelId);
+  const m = /^claude-[a-z]+-(\d{1,2})(?!\d)(?:-(\d{1,2})(?!\d))?/.exec(modelId);
   if (!m) return TIER_STANDARD;
   const major = Number(m[1]);
-  const minor = Number(m[2]);
+  const minor = Number(m[2] ?? 0);
   return major > 4 || (major === 4 && minor >= 7) ? TIER_HIGH : TIER_STANDARD;
 }
 
@@ -57,27 +53,19 @@ interface AnthropicResponse {
   usage?: { input_tokens?: number; output_tokens?: number };
 }
 
-export class AnthropicClient implements ModelClient {
-  readonly id: string;
-  private readonly key: string;
-  private readonly model: string;
+export class AnthropicClient extends ProviderClient {
   private readonly tier: ImageTier;
-  private readonly fetchFn: FetchFn;
 
-  constructor(opts: { model: string; secretsDir?: string; fetchFn?: FetchFn }) {
-    this.model = opts.model;
-    this.id = `anthropic/${opts.model}`;
-    const dir = opts.secretsDir ?? process.env.SECRETS_DIR ?? '/run/secrets';
-    this.key = fs.readFileSync(path.join(dir, 'ANTHROPIC_API_KEY'), 'utf8').trim();
+  constructor(opts: ProviderOptions) {
+    super('anthropic', 'ANTHROPIC_API_KEY', opts);
     this.tier = tierFor(opts.model);
-    this.fetchFn = opts.fetchFn ?? fetch;
   }
 
   imageSize(screen: Size): Size {
     return resizedSize(screen.width, screen.height, this.tier.maxEdge, this.tier.maxTokens);
   }
 
-  async structured(input: StructuredInput): Promise<ModelReply> {
+  protected async complete(input: StructuredInput, opts: CallOptions): Promise<Completion> {
     const userContent: unknown[] = input.parts.map((p) =>
       p.type === 'image'
         ? { type: 'image', source: { type: 'base64', media_type: 'image/png', data: p.png.toString('base64') } }
@@ -85,7 +73,7 @@ export class AnthropicClient implements ModelClient {
     );
     const body = {
       model: this.model,
-      max_tokens: 4096,
+      max_tokens: MAX_OUTPUT_TOKENS,
       system: input.system,
       messages: [{ role: 'user', content: userContent }],
       output_config: { format: { type: 'json_schema', schema: input.schema } },
@@ -95,29 +83,13 @@ export class AnthropicClient implements ModelClient {
       'https://api.anthropic.com/v1/messages',
       { 'x-api-key': this.key, 'anthropic-version': '2023-06-01' },
       body,
+      { signal: opts.signal },
     );
-    if (data.stop_reason === 'refusal') {
-      const refusal = data.content
-        ?.map((c) => c.text ?? '')
-        .join(' ')
-        .trim();
-      return {
-        raw: { action: { kind: 'done', status: 'FAILED', summary: `Model refusal: ${refusal || 'no reason given'}` } },
-        usage: { input_tokens: data.usage?.input_tokens ?? 0, output_tokens: data.usage?.output_tokens ?? 0 },
-      };
-    }
-    const block = data.content?.find((c) => c.type === 'text');
-    if (!block?.text) throw new Error('Anthropic response had no text content block');
     return {
-      raw: JSON.parse(block.text),
-      usage: { input_tokens: data.usage?.input_tokens ?? 0, output_tokens: data.usage?.output_tokens ?? 0 },
+      text: data.content?.find((c) => c.type === 'text')?.text,
+      refusal: data.stop_reason === 'refusal' ? (data.content ?? []).map((c) => c.text ?? '').join(' ') : undefined,
+      truncated: data.stop_reason === 'max_tokens',
+      usage: data.usage,
     };
-  }
-
-  async next(input: NextInput): Promise<ModelReply> {
-    const parts: StructuredInput['parts'] = [];
-    if (input.observation.screenshot) parts.push({ type: 'image', png: input.observation.screenshot.png });
-    parts.push({ type: 'text', text: buildUserText(input) });
-    return this.structured({ system: systemPromptFor(input.observation, input.plan), parts, schema: input.schema, name: 'agent_turn' });
   }
 }

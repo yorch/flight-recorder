@@ -54,7 +54,7 @@ describe('NetworkPanel', () => {
   it('renders every request from GET /api/runs/:id/network', async () => {
     const v = render(<NetworkPanel runId={RUN} live={false} />);
     await waitFor(() => expect(seqs(v.container)).toEqual(['1', '2', '3', '4']));
-    expect(fetchMock).toHaveBeenCalledWith(`/api/runs/${RUN}/network`);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(`/api/runs/${RUN}/network`);
     const failed = rowsOf(v.container)[2] as HTMLElement;
     expect(failed.className).toContain('row-bad');
     expect(within(failed).getByText('ERR')).toBeTruthy();

@@ -1,45 +1,73 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ApiError,
   apiGet,
   artifactUrl,
   type ChaptersFile,
+  errorText,
+  getJsonLines,
   type LiveProgress,
   type RunDetail,
+  type RunEnd,
   type RunJson,
   type StatusInfo,
   type TimelineEvent,
 } from './api.ts';
+import { startPoll } from './poll.ts';
+import { newerStatus } from './status.ts';
+
+export type LinkState = 'connecting' | 'live' | 'reconnecting';
 
 export interface RunData {
   detail: RunDetail | null;
   error: string | null;
-  liveStatus: StatusInfo | null;
+  /** The API says this run does not exist. */
+  missing: boolean;
+  status: StatusInfo | null;
   run: RunJson | null;
-  phase: string | null;
+  /** Set when the run ended without a run.json (crash, failed start, cancelled in the queue). */
+  end: RunEnd | null;
   terminal: boolean;
   events: TimelineEvent[];
   progress: LiveProgress | null;
   shots: string[];
   chapters: ChaptersFile | null;
-  sseState: 'open' | 'closed';
+  link: LinkState;
   reload: () => Promise<RunDetail | null>;
 }
 
+const POLL_MS = 4000;
+/** report.json lands just after run.json, and some runs never get one: look again a few times, then stop. */
+const SETTLE_ROUNDS = 5;
+const RETRY_MAX_MS = 30_000;
+
+/** How the run ended, when there is no run.json to say so. */
+export function endOf(d: RunDetail | null): RunEnd | null {
+  if (!d?.terminal || d.run) return null;
+  return {
+    status: d.display_status,
+    error: d.runner_error,
+    exit_code: d.runner_exit_code,
+    log_tail: d.runner_log_tail,
+  };
+}
+
 /**
- * All run-detail IO: the detail API (polled every 4 s), the screenshots list
- * (every 1.5 s while live), the SSE stream (timeline events, `status`, `progress`,
- * `done`) and the terminal artifacts (chapters.json, events.jsonl).
+ * All run-detail IO: the detail API (polled every 4 s until the run has settled), the
+ * screenshots list (every 1.5 s while live), the SSE stream (timeline events, `status`,
+ * `progress`, `done`) and the terminal artifacts (chapters.json, events.jsonl).
  */
 export function useRunDetail(id: string): RunData {
   const [detail, setDetail] = useState<RunDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [missing, setMissing] = useState(false);
   const [liveStatus, setLiveStatus] = useState<StatusInfo | null>(null);
-  const [liveRun, setLiveRun] = useState<RunJson | null>(null);
+  const [done, setDone] = useState<RunJson | (RunEnd & { synthetic: true }) | null>(null);
   const [events, setEvents] = useState<TimelineEvent[]>([]);
   const [progress, setProgress] = useState<LiveProgress | null>(null);
   const [shots, setShots] = useState<string[]>([]);
   const [chapters, setChapters] = useState<ChaptersFile | null>(null);
-  const [sseState, setSseState] = useState<'open' | 'closed'>('closed');
+  const [link, setLink] = useState<LinkState>('connecting');
   const eventsSeen = useRef(new Set<number>());
 
   const load = useCallback(async () => {
@@ -50,7 +78,8 @@ export function useRunDetail(id: string): RunData {
       setError(null);
       return d;
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (err instanceof ApiError && err.code === 404) setMissing(true);
+      else setError(errorText(err));
       return null;
     }
   }, [id]);
@@ -65,63 +94,55 @@ export function useRunDetail(id: string): RunData {
   }, [id]);
 
   const loadTerminalArtifacts = useCallback(async () => {
-    try {
-      setChapters(await apiGet<ChaptersFile>(artifactUrl(id, 'chapters.json')));
-    } catch {
-      /* no postprocess output */
+    const [ch, evs] = await Promise.allSettled([
+      apiGet<ChaptersFile>(artifactUrl(id, 'chapters.json')),
+      getJsonLines<TimelineEvent>(artifactUrl(id, 'events.jsonl')),
+      loadShots(),
+    ]);
+    if (ch.status === 'fulfilled') setChapters(ch.value);
+    if (evs.status === 'fulfilled') {
+      for (const e of evs.value) eventsSeen.current.add(e.seq);
+      setEvents(evs.value);
     }
-    try {
-      const text = await (await fetch(artifactUrl(id, 'events.jsonl'))).text();
-      const evs = text
-        .split('\n')
-        .filter((l) => l.trim())
-        .map((l) => JSON.parse(l) as TimelineEvent);
-      for (const e of evs) eventsSeen.current.add(e.seq);
-      setEvents(evs);
-    } catch {
-      /* no events file */
-    }
-    void loadShots();
-    void load();
-  }, [id, load, loadShots]);
+  }, [id, loadShots]);
 
-  const run = liveRun ?? detail?.run ?? null;
-  const phase = liveStatus?.phase ?? detail?.status?.phase ?? null;
-  const terminal = run !== null;
+  const run = (done && !('synthetic' in done) ? done : null) ?? detail?.run ?? null;
+  const end = useMemo(() => (run ? null : (endOf(detail) ?? (done && 'synthetic' in done ? done : null))), [run, detail, done]);
+  const terminal = run !== null || end !== null;
+  const status = useMemo(() => newerStatus(liveStatus, detail?.status ?? null), [liveStatus, detail]);
 
-  // Initial load + detail refresh every 4 s.
+  // Detail refresh every 4 s; once the run has ended, until its report is in. The
+  // `done` event restarts the loop so the final state shows at once.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `done` is the restart trigger
   useEffect(() => {
-    let cancelled = false;
-    void load().then((d) => {
-      if (d?.run) void loadTerminalArtifacts();
-      else void loadShots();
-    });
-    const iv = window.setInterval(() => {
-      if (cancelled) return;
-      void load().then((d) => {
-        if (d?.run) void loadTerminalArtifacts();
-      });
-    }, 4000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(iv);
-    };
-  }, [load, loadShots, loadTerminalArtifacts]);
+    if (missing) return;
+    let settled = false;
+    let rounds = 0;
+    return startPoll(
+      async () => {
+        const d = await load();
+        if (!d?.run && !d?.terminal) return;
+        await loadTerminalArtifacts();
+        settled = d.report !== null || ++rounds >= SETTLE_ROUNDS;
+      },
+      () => (settled ? null : POLL_MS),
+    );
+  }, [missing, load, loadTerminalArtifacts, done]);
 
   // Live screenshots every 1.5 s while the run is non-terminal.
   useEffect(() => {
-    if (terminal) return;
-    const iv = window.setInterval(() => void loadShots(), 1500);
-    return () => window.clearInterval(iv);
-  }, [terminal, loadShots]);
+    if (terminal || missing) return;
+    return startPoll(loadShots, () => 1500);
+  }, [terminal, missing, loadShots]);
 
-  // SSE: the server closes with a 'done' event once run.json exists. EventSource
-  // reconnects on stream failure using the server's `retry:` interval; we close
-  // permanently at terminal state.
+  // SSE: the server closes with a 'done' event once the run has ended. EventSource
+  // reconnects by itself after a dropped stream, but gives up for good on a non-200
+  // answer (a 502 while the server restarts), so that case is reopened here.
   useEffect(() => {
-    if (terminal) return;
-    const es = new EventSource(`/api/runs/${id}/events`);
-    setSseState('open');
+    if (terminal || missing) return;
+    let es: EventSource;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let wait = 1000;
     const json = <T>(m: Event, set: (v: T) => void) => {
       try {
         set(JSON.parse((m as MessageEvent).data as string) as T);
@@ -129,28 +150,45 @@ export function useRunDetail(id: string): RunData {
         /* partial write */
       }
     };
-    es.onmessage = (m) =>
-      json<TimelineEvent>(m, (e) => {
-        if (eventsSeen.current.has(e.seq)) return;
-        eventsSeen.current.add(e.seq);
-        setEvents((prev) => [...prev, e]);
+    const open = () => {
+      es = new EventSource(`/api/runs/${id}/events`);
+      es.onopen = () => {
+        wait = 1000;
+        setLink('live');
+      };
+      es.onmessage = (m) =>
+        json<TimelineEvent>(m, (e) => {
+          if (eventsSeen.current.has(e.seq)) return;
+          eventsSeen.current.add(e.seq);
+          setEvents((prev) => [...prev, e]);
+        });
+      es.addEventListener('status', (m) => json(m, setLiveStatus));
+      es.addEventListener('progress', (m) => json(m, setProgress));
+      es.addEventListener('done', (m) => {
+        es.close();
+        json(m, setDone);
       });
-    es.addEventListener('status', (m) => json(m, setLiveStatus));
-    es.addEventListener('progress', (m) => json(m, setProgress));
-    es.addEventListener('done', (m) => {
-      json(m, setLiveRun);
-      es.close();
-      setSseState('closed');
-      void loadTerminalArtifacts();
-    });
-    es.onerror = () => {
-      if (es.readyState === EventSource.CLOSED) setSseState('closed');
+      es.onerror = () => {
+        setLink('reconnecting');
+        if (es.readyState !== EventSource.CLOSED) return;
+        clearTimeout(timer);
+        timer = setTimeout(open, wait);
+        wait = Math.min(wait * 2, RETRY_MAX_MS);
+      };
     };
+    open();
     return () => {
+      clearTimeout(timer);
       es.close();
-      setSseState('closed');
+      setLink('connecting');
     };
-  }, [id, terminal, loadTerminalArtifacts]);
+  }, [id, terminal, missing]);
 
-  return { detail, error, liveStatus, run, phase, terminal, events, progress, shots, chapters, sseState, reload: load };
+  // The plan is written just before the approval gate opens: fetch it now, not at the next poll.
+  const awaiting = status?.phase === 'awaiting_approval';
+  useEffect(() => {
+    if (awaiting) void load();
+  }, [awaiting, load]);
+
+  return { detail, error, missing, status, run, end, terminal, events, progress, shots, chapters, link, reload: load };
 }
