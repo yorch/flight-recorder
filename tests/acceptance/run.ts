@@ -274,7 +274,11 @@ const CRITERIA: Criterion[] = [
         summary = 'no run.json';
       }
       return {
-        pass: r.code === 2 && status === 'ERROR' && /invariant|Invariant|Screen\/viewport/i.test(summary + r.out),
+        pass:
+          r.code === 2 &&
+          status === 'ERROR' &&
+          /^ERROR: Harness error: /m.test(r.out) &&
+          /invariant|Invariant|Screen\/viewport/i.test(summary + r.out),
         evidence: { code: r.code, status, summary },
       };
     },

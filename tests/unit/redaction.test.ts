@@ -5,7 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { MASKED_PASSWORD, maskObservation } from '../../src/agent/mask.ts';
 import { isReservedSecret } from '../../src/reserved-secrets.ts';
-import { _resetSecrets, expandForCheck, literalSecretIn, loadSecrets, redact, redactDeep, SecretBindingError } from '../../src/secrets.ts';
+import {
+  _resetSecrets,
+  expandForCheck,
+  literalSecretIn,
+  loadSecrets,
+  readSecretFile,
+  redact,
+  redactDeep,
+  SecretBindingError,
+} from '../../src/secrets.ts';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'redaction-'));
 const values = { MAIL: 'qa+1@example.test', PW: 'pa"s\\s w*rd', PW_LONG: 'pa"s\\s w*rd-extended', PIN: '960' };
@@ -60,6 +69,13 @@ describe('reserved and malformed secret names', () => {
   it('knows the platform keys', () => {
     for (const n of ['OPENAI_API_KEY', 'RUNNER_TOKEN', 'UI_TOKEN']) assert.ok(isReservedSecret(n), n);
     for (const n of ['TEST_USER_EMAIL', 'MY_RUNNER_TOKEN', 'API_KEY_HINT']) assert.ok(!isReservedSecret(n), n);
+  });
+  it('an unusable secret file is explained with the path on the host', () => {
+    fs.writeFileSync(path.join(dir, 'BLANK'), ' \n');
+    fs.mkdirSync(path.join(dir, 'FOLDER'));
+    assert.throws(() => readSecretFile('NOPE', dir), /^Error: secrets\/NOPE is missing/);
+    assert.throws(() => readSecretFile('BLANK', dir), /^Error: secrets\/BLANK is empty/);
+    assert.throws(() => readSecretFile('FOLDER', dir), /EISDIR/);
   });
   it('loadSecrets refuses them even when the file exists', () => {
     assert.throws(() => loadSecrets(['ANTHROPIC_API_KEY'], dir), /platform key/);

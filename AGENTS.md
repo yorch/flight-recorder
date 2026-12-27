@@ -30,7 +30,7 @@ The runner reads `./secrets/RUNNER_TOKEN` (auto-generated on first start) and dr
 - The TestSpec schema is strict: unknown keys fail the run before it starts.
 - A run that ends without `run.json` shows as `ERROR` or `CANCELLED` with `terminal: true` (SPEC §16.2). An unreachable runner alone never makes a run terminal. The control plane keeps such an end in the request dir's `ended.json`.
 - `network: "full"` still blocks private, loopback, link-local and metadata addresses unless the spec lists the host (SPEC §2.4).
-- On Linux with a host uid other than 1000, start the console with `UI_UID=$(id -u) UI_GID=$(id -g)`.
+- On Linux, `eval "$(sh scripts/host-env.sh)"` sets `RUNNER_BIND` and `UI_UID`/`UI_GID`; the `just` recipes do it themselves. Secret files must be readable by uid 1000 (README, "Linux").
 - Environment variables are listed in SPEC §10.
 
 ### Exposing the console through a tunnel
@@ -54,6 +54,7 @@ bunfig.toml              bun test config: coverage excludes (the aggregate gate 
 scripts/coverage.ts      lcov parsing + expected-source inventory (unit-tested)
 scripts/coverage-gate.ts SPEC §14 CLI: aggregate floors + complete-report check
 scripts/ui-gate.ts       authenticating proxy for tunnels (+ access-jwt.ts, Cloudflare Access)
+scripts/host-env.sh      Linux settings for runner and console, as shell assignments (used by the Justfile)
 scripts/setup-test-secrets.sh  fixture login credentials; keeps existing files unless --force
 scripts/site/ + site/    documentation site generated from README, SPEC and ARCHITECTURE (SPEC §14.1)
 docs/ARCHITECTURE.md     structure reassessment: what lives where, what should move next

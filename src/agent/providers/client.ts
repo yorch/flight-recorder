@@ -1,6 +1,5 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import type { Size } from '../../events.ts';
+import { readSecretFile } from '../../secrets.ts';
 import type { CallOptions, ModelClient, ModelReply, NextInput, StructuredInput } from '../contract.ts';
 import { buildUserText, systemPromptFor } from '../prompt.ts';
 
@@ -46,8 +45,7 @@ export abstract class ProviderClient implements ModelClient {
   constructor(provider: string, keyName: string, opts: ProviderOptions) {
     this.model = opts.model;
     this.id = `${provider}/${opts.model}`;
-    const dir = opts.secretsDir ?? process.env.SECRETS_DIR ?? '/run/secrets';
-    this.key = fs.readFileSync(path.join(dir, keyName), 'utf8').trim();
+    this.key = readSecretFile(keyName, opts.secretsDir).trim();
     this.fetchFn = opts.fetchFn ?? fetch;
   }
 

@@ -434,15 +434,18 @@ case "$*" in
   *" ps -a -q orchestrator") echo cid ;;
   "wait cid") while [ -e "${dir}/block" ]; do sleep 0.05; done; echo 0 ;;
   "inspect "*) echo "${status}" ;;
+  "logs --tail 1 cid") echo 'UNVERIFIED: nothing was checked' ;;
 esac
 `,
       { mode: 0o755 },
     );
-    const start = () =>
-      spawn('sh', [path.join(REPO, 'scripts/run-test.sh'), 'specs/x.json', 'stub/x'], {
+    fs.mkdirSync(path.join(dir, 'tests/specs'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'tests/specs/x.json'), '{}');
+    const start = (spec = 'specs/x.json') =>
+      spawn('sh', [path.join(REPO, 'scripts/run-test.sh'), spec, 'stub/x'], {
         cwd: dir,
         env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
-        stdio: 'ignore',
+        stdio: ['ignore', fs.openSync(path.join(dir, 'out'), 'w'), 'ignore'],
       });
     const log = () => (fs.existsSync(path.join(dir, 'log')) ? fs.readFileSync(path.join(dir, 'log'), 'utf8') : '');
     return { dir, start, log };
@@ -453,6 +456,14 @@ esac
     const f = fakeRun('exited:3');
     assert.equal(await exitOf(f.start()), 3);
     assert.match(f.log(), / down -v/);
+    // The reason comes last; no artifact directory was made, so none is named.
+    assert.match(fs.readFileSync(path.join(f.dir, 'out'), 'utf8'), /\nUNVERIFIED: nothing was checked\n$/);
+  });
+
+  it('run-test.sh refuses a test file that does not exist before it starts anything', async () => {
+    const f = fakeRun('exited:0');
+    assert.equal(await exitOf(f.start('tests/specs/x.json')), 2);
+    assert.equal(f.log(), '');
   });
 
   it('run-test.sh never reports success for a container that is not finished', async () => {

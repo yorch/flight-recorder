@@ -133,15 +133,15 @@ site-docs:
 # app (runner daemon + control plane)
 # --------------------------------------------------------------------------
 
-# Run the host runner daemon on 127.0.0.1:7071 (foreground, needs Docker; FIXTURES=1 for the fixture sites)
+# Run the host runner daemon on port 7071 (foreground, needs Docker; FIXTURES=1 for the fixture sites)
 [group('app')]
 runner:
-    COMPOSE_OVERLAYS={{overlays}} bun run runner
+    eval "$(sh scripts/host-env.sh)"; COMPOSE_OVERLAYS={{overlays}} bun run runner
 
 # Build and start the console + control-plane API on http://127.0.0.1:7070
 [group('app')]
 up:
-    docker compose -f docker-compose.ui.yml up -d --build --wait
+    eval "$(sh scripts/host-env.sh)"; docker compose -f docker-compose.ui.yml up -d --build --wait
     @echo "console: http://127.0.0.1:7070"
 
 # Stop the console (volumes included)
@@ -159,6 +159,7 @@ logs:
 dev:
     #!/usr/bin/env bash
     set -euo pipefail
+    eval "$(sh scripts/host-env.sh)"
     COMPOSE_OVERLAYS={{overlays}} bun run runner &
     runner=$!
     trap 'kill "$runner" 2>/dev/null || true' EXIT INT TERM

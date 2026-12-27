@@ -1952,6 +1952,7 @@ scripts/run-test.sh specs/login.json anthropic/<model-id>
 - derives `AGENT_EGRESS_HOSTS` from the provider (`api.anthropic.com`, `api.openai.com`, or a dummy for `stub`);
 - adds any `COMPOSE_OVERLAYS` (for example, the acceptance fixtures);
 - runs `docker compose -p run-$RUN_ID up --build -d`, then `docker wait`s on the orchestrator container. `--exit-code-from` would imply `--abort-on-container-exit`, so a proxy that exits early (an invalid TestSpec) would stop the browser mid-start and leave the orchestrator hanging in `Created`;
+- prints the run's status and reason (the orchestrator's last output line) and, if there is one, its artifact directory;
 - always tears down with `down -v`, also when it is interrupted (SIGINT, SIGTERM, SIGHUP);
 - exits with the run's exit code.
 
@@ -2256,7 +2257,7 @@ The evaluator can only downgrade a run: its `MET` never passes a criterion witho
 ### 16.1 Runner Daemon (`src/runner/`, host process)
 
 - **Process.** Node 26 on the host (`bun run runner`). It is the only component that talks to Docker.
-- **Network.** It listens on `RUNNER_BIND` (default `127.0.0.1:7071`). On Linux, set it to the docker0 gateway (`172.17.0.1:7071`), because containers can't reach the host's loopback there. The UI reaches it at `http://host.docker.internal:7071`, with `extra_hosts: host-gateway`.
+- **Network.** It listens on `RUNNER_BIND` (default `127.0.0.1:7071`). On Linux, set it to the docker0 gateway (`172.17.0.1:7071`), because containers can't reach the host's loopback there; `scripts/host-env.sh` prints this setting and the ones under *File ownership*, and the `just` recipes use it. The UI reaches it at `http://host.docker.internal:7071`, with `extra_hosts: host-gateway`.
 - **Auth.** Every request needs `Authorization: Bearer <token>`, read from `./secrets/RUNNER_TOKEN` (generated on first start if absent). Comparison is constant-time.
 - **API:**
   - `GET /runs`: `{ runs: RunnerRun[] }`, every run the runner knows, with `error` and `log_tail` always `null`.

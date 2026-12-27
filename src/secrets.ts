@@ -31,15 +31,31 @@ function rebuildMatcher(): void {
   matcher = forms.length ? new RegExp(forms.join('|'), 'g') : null;
 }
 
+/** A secret file's text. An unusable one is a set-up mistake, so the message says what to do on the host. */
+export function readSecretFile(name: string, dir = process.env.SECRETS_DIR ?? '/run/secrets'): string {
+  let text: string;
+  try {
+    text = fs.readFileSync(path.join(dir, name), 'utf8');
+  } catch (err) {
+    const { code } = err as NodeJS.ErrnoException;
+    if (code === 'ENOENT') throw new Error(`secrets/${name} is missing: put the value in that file`);
+    if (code === 'EACCES') {
+      const uid = process.getuid?.();
+      throw new Error(`secrets/${name} is not readable by the run container's user (uid ${uid}): see "Linux" in README.md`);
+    }
+    throw err;
+  }
+  if (!text.trim()) throw new Error(`secrets/${name} is empty`);
+  return text;
+}
+
 /** Loads /run/secrets/<NAME> values (dir configurable via env SECRETS_DIR) into the process registry. */
 export function loadSecrets(names: string[], dir = process.env.SECRETS_DIR ?? '/run/secrets'): Map<string, string> {
   _resetSecrets();
   for (const name of names) {
     if (!/^[A-Za-z0-9_]+$/.test(name)) throw new SecretBindingError(`Invalid secret name: ${name}`);
     if (isReservedSecret(name)) throw new SecretBindingError(`${name} is a platform key and may not be used by a run`);
-    const file = path.join(dir, name);
-    if (!fs.existsSync(file)) throw new SecretBindingError(`Missing secret file: ${file}`);
-    registry.set(name, fs.readFileSync(file, 'utf8').replace(/\r?\n$/, ''));
+    registry.set(name, readSecretFile(name, dir).replace(/\r?\n$/, ''));
   }
   rebuildMatcher();
   return new Map(registry);

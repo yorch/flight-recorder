@@ -361,7 +361,7 @@ describe('RunDetailPage', () => {
     expect(one(v.container, 'link-state').textContent).toBe('Finished');
     expect(v.queryByTestId('live-progress')).toBeNull();
     expect(button('Cancel').disabled).toBe(true);
-    expect(FakeEventSource.all.at(-1)?.readyState).toBe(FakeEventSource.CLOSED);
+    await waitFor(() => expect(FakeEventSource.all.at(-1)?.readyState).toBe(FakeEventSource.CLOSED)); // closed by an effect, after the render
     expect(document.title).toBe('ERROR · UI e2e blog · Flight Recorder');
   });
 

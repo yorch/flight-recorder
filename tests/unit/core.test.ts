@@ -147,7 +147,7 @@ describe('secrets', () => {
     assert.throws(() => resolvePlaceholders('{{secret:GONE}}', spec, { origin: 'http://x', inputType: 'text' }), SecretBindingError);
   });
   it('missing file throws', () => {
-    assert.throws(() => loadSecrets(['MISSING'], dir), SecretBindingError);
+    assert.throws(() => loadSecrets(['MISSING'], dir), /secrets\/MISSING is missing/);
   });
   it('redact is a no-op with empty registry', () => {
     _resetSecrets();
