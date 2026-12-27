@@ -365,7 +365,7 @@ export function NewRun() {
                 />
                 {fieldError('f-hosts')}
                 <p id="hosts-hint" className="hint">
-                  Servers those pages load from, such as a CDN or an API. The port is 443 if you leave it out.
+                  Servers the pages of the test load from, such as a CDN or an API. The port is 443 if you leave it out.
                 </p>
               </div>
               <div className="field">

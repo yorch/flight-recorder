@@ -135,7 +135,7 @@ export interface NetworkEntriesResult {
  * Shapes `network.jsonl` for `GET /api/runs/:id/network` (§16.2), capped at
  * NETWORK_ENTRIES_CAP. Falls back to `logs/proxy-access.log` (`source: 'proxy'`)
  * (browser port only) when the file is missing or yields no entries; `source: 'none'` when neither exists.
- * `blocked: true` marks a request the proxy refused; over https only its log can tell that from a site that is down.
+ * `blocked: true` marks a request the proxy refused; unless the page got to see its answer, only its log can tell that from a site that is down.
  */
 export function networkEntries(
   jsonl: string | null | undefined,
@@ -150,7 +150,7 @@ export function networkEntries(
   const denied = new Set(access.filter(isDenied).map(targetHostPort));
   const isBlocked = (e: Record<string, unknown>): boolean =>
     String((e.headers_in as Record<string, unknown> | null)?.['x-squid-error'] ?? '').startsWith('ERR_ACCESS_DENIED') ||
-    (String(e.error).includes('ERR_TUNNEL_CONNECTION_FAILED') && denied.has(hostPort(String(e.url))));
+    ((Boolean(e.error) || e.status === 403) && denied.has(hostPort(String(e.url))));
 
   const cdp: Record<string, unknown>[] = [];
   for (const line of (jsonl ?? '').split('\n')) {
