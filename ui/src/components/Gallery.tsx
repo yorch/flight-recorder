@@ -1,6 +1,7 @@
 import { type CSSProperties, useMemo, useState } from 'react';
 import type { Report } from '../lib/api.ts';
 import { baseName, flattenGroups, groupScreenshots } from '../lib/gallery.ts';
+import { countOf, SHARE_NOTICE } from '../lib/status.ts';
 import { Lightbox } from './Lightbox.tsx';
 import { Panel } from './Panel.tsx';
 import { Tag } from './StatusBadge.tsx';
@@ -16,7 +17,13 @@ export function Gallery({ runId, report, names }: { runId: string; report: Repor
   if (groups.length === 0) return <p className="empty">No screenshots captured yet.</p>;
   let n = 0;
   return (
-    <Panel title="Screenshots" testId="gallery" className="gallery-panel" meta={`${shots.length} frames · ${groups.length} groups`}>
+    <Panel
+      title="Screenshots"
+      testId="gallery"
+      className="gallery-panel"
+      meta={`${countOf(shots.length, 'frames')} · ${countOf(groups.length, 'groups')}`}
+    >
+      <p className="hint">{SHARE_NOTICE}</p>
       {groups.map((g) => {
         const outcome = outcomes.get(g.label);
         return (

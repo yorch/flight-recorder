@@ -85,6 +85,19 @@ describe('NetworkPanel', () => {
     expect(window.location.hash).toBe(`#/run/${RUN}?net.sort=ms%3Adesc`);
   });
 
+  it('sets requests blocked by the run policy apart from failures', async () => {
+    fetchMock.mockImplementation(async () =>
+      json({ ...log, entries: log.entries.map((e) => (e.seq === 3 ? { ...e, blocked: true } : e)) }),
+    );
+    const v = render(<NetworkPanel runId={RUN} live={false} preset="offline" />);
+    await waitFor(() => expect(v.getByText(/4 requests · 1 failed · 1 blocked/)).toBeTruthy());
+    const row = rowsOf(v.container)[2] as HTMLElement;
+    expect(within(row).getByText('BLOCKED')).toBeTruthy();
+    expect(within(row).getByText(/the network is off/)).toBeTruthy();
+    fireEvent.change(v.getByLabelText('Filter by Status'), { target: { value: 'blocked' } });
+    expect(seqs(v.container)).toEqual(['3']);
+  });
+
   it('expands a row to show request and response headers', async () => {
     const v = render(<NetworkPanel runId={RUN} live={false} />);
     await waitFor(() => expect(seqs(v.container)).toHaveLength(4));

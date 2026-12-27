@@ -98,6 +98,17 @@ describe('StubClient.structured', () => {
   });
 });
 
+describe('stub script shape', () => {
+  it('is checked when the script is loaded', () => {
+    for (const [script, re] of [
+      [{ hello: 1 }, /"turns" list/],
+      [[], /"turns" list/],
+      [{ turns: [{ action: { kind: 'done' } }, { kind: 'done' }] }, /turns\[1\] .*"action" with a "kind"/],
+    ] as const)
+      assert.throws(() => client(script), re);
+  });
+});
+
 describe('StubClient.next', () => {
   it('defaults plan_step/criterion to null so the loop can fill them in', async () => {
     const c = client({ turns: [{ action: { kind: 'assert_url', matches: 'x' } }] });

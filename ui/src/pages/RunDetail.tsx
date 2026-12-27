@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { ArtifactsPanel, EgressPanel } from '../components/ArtifactsPanel.tsx';
 import { Gallery } from '../components/Gallery.tsx';
 import { LiveFeed, LiveProgress, StepLog } from '../components/LiveProgress.tsx';
@@ -58,6 +58,21 @@ function Readout({ k, children, tone, title }: { k: string; children: ReactNode;
   );
 }
 
+/** What the run was asked to do, next to what it did. */
+function TestBrief({ instructions, startUrl, open }: { instructions: string; startUrl: string; open: boolean }) {
+  return (
+    <details className="test-brief" data-testid="test-brief" open={open}>
+      <summary>Test brief</summary>
+      <dl>
+        <dt>Instructions</dt>
+        <dd className="brief-instructions">{instructions}</dd>
+        <dt>Start URL</dt>
+        <dd className="mono wrap-any">{startUrl}</dd>
+      </dl>
+    </details>
+  );
+}
+
 function TabPanel({ id, active, children }: { id: RunTab; active: RunTab; children: ReactNode }) {
   // Every panel stays mounted (hidden when inactive) so filters, scroll, video
   // position and live SSE state survive tab switches.
@@ -76,6 +91,9 @@ export function RunDetailPage({ id }: { id: string }) {
   const tab = tabOf(params.get('tab'));
   const setTab = (t: RunTab) => replaceQuery(withTab(currentParams(), t));
   const mounted = useMounted();
+  const heading = useRef<HTMLHeadingElement | null>(null);
+  /** The control just used goes away or is disabled: keep the keyboard on this page. */
+  const focusHeading = () => mounted.current && heading.current?.focus();
   const [rerunning, setRerunning] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
@@ -87,10 +105,12 @@ export function RunDetailPage({ id }: { id: string }) {
   const onApprove = async (plan: Plan) => {
     await post('approve', { plan });
     await data.reload();
+    focusHeading();
   };
   const onReject = async () => {
     await post('reject', {});
     await data.reload();
+    focusHeading();
   };
   const onCancel = async () => {
     setCancelling(true);
@@ -102,6 +122,7 @@ export function RunDetailPage({ id }: { id: string }) {
       setActionError(errorText(err));
       setCancelling(false);
     }
+    focusHeading();
   };
   const onRerun = async () => {
     setRerunning(true);
@@ -137,6 +158,8 @@ export function RunDetailPage({ id }: { id: string }) {
   const eventCount = timelineRows(data.events).length;
   const showPlan = terminal || !(progress?.plan_steps.length ?? 0);
   const approvalTimeout = Number(detail?.spec?.approval_timeout_s ?? APPROVAL_TIMEOUT_S);
+  const goal = String(detail?.spec?.goal ?? report?.instructions ?? '');
+  const startUrl = String(detail?.spec?.start_url ?? report?.start_url ?? '');
   const title = titleOf(detail, id);
   usePageTitle(data.missing ? 'Run not found' : `${badge.text.toUpperCase()} · ${title}`);
   if (data.missing)
@@ -168,17 +191,19 @@ export function RunDetailPage({ id }: { id: string }) {
         </p>
         <div className="run-head-main">
           <div className="run-title">
-            <h1 tabIndex={-1}>{title}</h1>
+            <h1 ref={heading} tabIndex={-1}>
+              {title}
+            </h1>
             <div className="run-state">
               <span role="status">
                 <StatusBadge status={statusText} testId="phase" size="lg" />
+                {cancelling && !terminal && <span className="hint"> Stopping the run; this can take about 30 seconds.</span>}
               </span>
               {currentPlanStep && !terminal && <span className="mono state-step">plan step {currentPlanStep}</span>}
               <span className="link-state" data-testid="link-state">
                 {!terminal && data.link === 'live' && <span className="rec-dot" aria-hidden="true" />}
                 {terminal ? 'Finished' : LINK_TEXT[data.link]}
               </span>
-              {cancelling && !terminal && <span className="hint">Stopping the run; this can take about 30 seconds.</span>}
             </div>
           </div>
           <div className="run-actions">
@@ -239,6 +264,7 @@ export function RunDetailPage({ id }: { id: string }) {
       />
 
       <TabPanel id="overview" active={tab}>
+        {goal && <TestBrief instructions={goal} startUrl={startUrl} open={awaiting} />}
         {awaiting && planPanel}
         {!terminal && !awaiting && (
           <>
@@ -263,7 +289,13 @@ export function RunDetailPage({ id }: { id: string }) {
       </TabPanel>
       <TabPanel id="network" active={tab}>
         {detail ? (
-          <NetworkPanel runId={id} live={!terminal} active={tab === 'network'} onSummary={onNet} />
+          <NetworkPanel
+            runId={id}
+            live={!terminal}
+            active={tab === 'network'}
+            preset={String(detail.spec?.network ?? 'limited')}
+            onSummary={onNet}
+          />
         ) : (
           <p className="empty">Loading…</p>
         )}

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import * as z from 'zod';
+import { stubScriptProblem } from '../agent/stub-script.ts';
 import { parseTestSpec, type TestSpec, type TestSpecInput } from '../config.ts';
 import { errorText, formatZodError, readBody } from '../http-util.ts';
 import { isReservedSecret } from '../reserved-secrets.ts';
@@ -13,7 +14,7 @@ const MAX_UPLOAD_FILES = 20; // §16.2
 const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024; // §16.2
 const MULTIPART_CAP = MAX_UPLOAD_FILES * MAX_UPLOAD_FILE_BYTES + 128 * 1024; // + framing slack
 
-const CredentialSchema = z.object({
+const CredentialSchema = z.strictObject({
   name: z.string(),
   input_types: z.array(z.string()),
   origins: z.array(z.string()).optional(),
@@ -29,7 +30,7 @@ const RunFormSchema = z.object({
   allowed_hosts: z.array(z.string()).optional(),
   credentials: z.array(CredentialSchema).optional(),
   budgets: z
-    .object({ max_steps: z.number().optional(), timeout_s: z.number().optional(), max_model_tokens: z.number().optional() })
+    .strictObject({ max_steps: z.number().optional(), timeout_s: z.number().optional(), max_model_tokens: z.number().optional() })
     .optional(),
   review_plan: z.boolean().optional(),
   approval_timeout_s: z.number().optional(),
@@ -38,6 +39,9 @@ const RunFormSchema = z.object({
   stub_script: z.unknown().optional(), // stub provider: script object (or JSON text) written to stub/script.json
 });
 export type RunForm = z.infer<typeof RunFormSchema>;
+
+const BUDGET_FIELDS = ['max_steps', 'timeout_s', 'max_model_tokens']; // accepted at the top level too
+const FIELDS = [...Object.keys(RunFormSchema.shape), ...BUDGET_FIELDS];
 
 /** Free text: taken as typed, never parsed (a title may be `404`). */
 const textField = (v: unknown): unknown => (v === null || v === '' ? undefined : v);
@@ -67,9 +71,19 @@ const listField = (v: unknown): unknown => {
 };
 
 export function formFromBody(fields: Record<string, unknown>, uploads: string[] = []): RunForm {
-  const budgets = jsonField(fields.budgets);
-  const budgetOf = (k: string) => jsonField(fields[k]) ?? jsonField((budgets as Record<string, unknown> | undefined)?.[k]);
+  const unknown = Object.keys(fields).filter((k) => !FIELDS.includes(k));
+  if (unknown.length)
+    throw new FormError(`unknown field ${unknown.map((k) => `'${k.slice(0, 50)}'`).join(', ')} (known: ${FIELDS.join(', ')})`);
+  const budgets = jsonField(fields.budgets) ?? {};
+  const isObject = typeof budgets === 'object' && !Array.isArray(budgets);
+  const nested = isObject ? Object.fromEntries(Object.entries(budgets).map(([k, v]) => [k, jsonField(v)])) : {};
+  const top = Object.fromEntries(BUDGET_FIELDS.map((k) => [k, jsonField(fields[k])]).filter(([, v]) => v !== undefined));
   const declared = listField(fields.assets) ?? [];
+  const missing = Array.isArray(declared) ? declared.filter((a) => !uploads.includes(String(a))) : [];
+  if (missing.length)
+    throw new FormError(
+      `no file was uploaded for asset ${missing.map((a) => `'${String(a)}'`).join(', ')} (send it as multipart/form-data)`,
+    );
   const raw = {
     title: textField(fields.title),
     instructions: textField(fields.instructions) ?? '',
@@ -78,7 +92,7 @@ export function formFromBody(fields: Record<string, unknown>, uploads: string[] 
     allowed_origins: listField(fields.allowed_origins),
     allowed_hosts: listField(fields.allowed_hosts),
     credentials: jsonField(fields.credentials),
-    budgets: { max_steps: budgetOf('max_steps'), timeout_s: budgetOf('timeout_s'), max_model_tokens: budgetOf('max_model_tokens') },
+    budgets: isObject ? { ...nested, ...top } : budgets,
     review_plan: jsonField(fields.review_plan),
     approval_timeout_s: jsonField(fields.approval_timeout_s),
     network: textField(fields.network),
@@ -149,15 +163,17 @@ export function stubScriptText(form: RunForm): string | null {
   if (!isStubModel(form.model ?? '')) return null;
   const s = form.stub_script;
   if (s === undefined || s === null || s === '') return `${JSON.stringify(DEFAULT_STUB_SCRIPT)}\n`;
+  let script = s;
   if (typeof s === 'string') {
     try {
-      JSON.parse(s);
+      script = JSON.parse(s);
     } catch {
       throw new FormError('stub_script is not valid JSON');
     }
-    return s.endsWith('\n') ? s : `${s}\n`;
   }
-  return `${JSON.stringify(s)}\n`;
+  const problem = stubScriptProblem(script);
+  if (problem) throw new FormError(`stub_script: ${problem}`);
+  return `${JSON.stringify(script)}\n`;
 }
 
 /**
@@ -168,14 +184,11 @@ export function stubScriptText(form: RunForm): string | null {
 export function buildSpec(form: RunForm): TestSpec {
   const instructions = (form.instructions ?? '').trim();
   if (!instructions) throw new FormError('instructions are required');
-  let startOrigin: string;
-  try {
-    const u = new URL(form.start_url);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('scheme');
-    startOrigin = u.origin;
-  } catch {
-    throw new FormError('start_url must be an http(s) URL');
-  }
+  const start = URL.canParse(form.start_url) ? new URL(form.start_url) : null;
+  if (!start || !/^https?:$/.test(start.protocol)) throw new FormError('start_url must be an http(s) URL');
+  // The URL is stored and shown in reports, so a password in it would be too.
+  if (start.username || start.password) throw new FormError('start_url must not contain a user name or password; use credentials instead');
+  const startOrigin = start.origin;
 
   const secrets: Record<string, { origins: string[]; input_types: string[] }> = {};
   for (const c of form.credentials ?? []) {

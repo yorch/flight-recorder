@@ -189,13 +189,26 @@ export class ApiError extends Error {
   }
 }
 
+export const SESSION_ENDED = 'Your session has ended. Reload the page to sign in again.';
+
 /** The sentence shown to a person for any failed call. */
 export function errorText(err: unknown): string {
   if (err instanceof TypeError) return 'Cannot reach the server. Check that the console is still running.';
   return err instanceof Error ? err.message : String(err);
 }
 
+const NO_REDIRECT = { redirect: 'manual' } as const;
+
+/**
+ * Only a login in front of the console answers 401 (the gate) or redirects (Cloudflare Access, to a
+ * sign-in page on another site, which following would report as "Cannot reach the server").
+ */
+function checkSession(res: Response): void {
+  if (res.status === 401 || res.type === 'opaqueredirect') throw new ApiError(401, SESSION_ENDED);
+}
+
 async function parse(res: Response): Promise<unknown> {
+  checkSession(res);
   const body = (await res.json().catch(() => null)) as { error?: string } | null;
   if (!res.ok) throw new ApiError(res.status, body?.error ?? `The server answered with an error (HTTP ${res.status}).`);
   return body;
@@ -208,7 +221,7 @@ async function getWith<T>(path: string, read: (res: Response) => Promise<T>): Pr
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(new Error('The server did not answer within 10 seconds.')), GET_TIMEOUT_MS);
   try {
-    return await read(await fetch(path, { signal: ctl.signal }));
+    return await read(await fetch(path, { ...NO_REDIRECT, signal: ctl.signal }));
   } finally {
     clearTimeout(timer);
   }
@@ -219,6 +232,7 @@ export const apiGet = <T>(path: string): Promise<T> => getWith(path, async (res)
 /** JSON-lines artifact; a truncated line (killed run) is skipped, not fatal. */
 export const getJsonLines = <T>(path: string): Promise<T[]> =>
   getWith(path, async (res) => {
+    checkSession(res);
     if (!res.ok) throw new ApiError(res.status, `HTTP ${res.status}`);
     return (await res.text()).split('\n').flatMap((line) => {
       try {
@@ -231,13 +245,18 @@ export const getJsonLines = <T>(path: string): Promise<T[]> =>
 
 export async function apiPost<T>(path: string, body: unknown): Promise<T> {
   return (await parse(
-    await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) }),
+    await fetch(path, {
+      ...NO_REDIRECT,
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body ?? {}),
+    }),
   )) as T;
 }
 
 export async function apiPostForm<T>(path: string, form: FormData): Promise<T> {
   // Content-Type is left to the browser so the multipart boundary is set correctly.
-  return (await parse(await fetch(path, { method: 'POST', body: form }))) as T;
+  return (await parse(await fetch(path, { ...NO_REDIRECT, method: 'POST', body: form }))) as T;
 }
 
 export const artifactUrl = (runId: string, rel: string): string => `/artifacts/${runId}/${rel}`;

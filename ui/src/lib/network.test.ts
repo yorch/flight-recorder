@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { domainOf, normalizeNetwork, resultOf, statusClass } from './network.ts';
+import { domainOf, isBad, normalizeNetwork, resultOf, statusClass } from './network.ts';
 
 describe('normalizeNetwork', () => {
   it('fills defaults for partial entries and keeps known fields', () => {
@@ -56,6 +56,15 @@ describe('network helpers', () => {
     expect(statusClass({ status: null, error: null })).toBe('pending');
     expect(statusClass({ status: 0, error: null })).toBe('failed');
     expect(statusClass({ status: 200, error: 'net::ERR_ABORTED' })).toBe('failed');
+  });
+  it('a request blocked by the run policy is not a site failure', () => {
+    const e = { status: null, error: 'net::ERR_TUNNEL_CONNECTION_FAILED', blocked: true, squid_result: null, cached: false };
+    expect(normalizeNetwork({ entries: [{ blocked: true }, {}] }).entries.map((x) => x.blocked)).toEqual([true, false]);
+    expect(statusClass(e)).toBe('blocked');
+    expect(isBad(e)).toBe(true);
+    expect(resultOf(e)).toMatch(/allowlist/);
+    expect(resultOf(e, 'full')).toMatch(/private address/);
+    expect(resultOf(e, 'offline')).toMatch(/network is off/);
   });
   it('resultOf prefers the error, then the proxy verdict, then cached', () => {
     expect(resultOf({ error: 'boom', squid_result: 'TCP_DENIED', cached: true })).toBe('boom');

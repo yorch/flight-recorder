@@ -8,7 +8,7 @@ import { RUN_ID_RE } from '../../src/runner/request.ts';
 import { createApiHandler } from '../../src/server/api.ts';
 import { listArtifacts } from '../../src/server/files.ts';
 import { buildSpec, FormError, newRunId, resolveModel, sanitizeFilename, stubScriptText } from '../../src/server/form.ts';
-import { ARTIFACT_CSP, hostAllowed, mutationGuard, originAllowed, resolveUnder } from '../../src/server/guards.ts';
+import { ARTIFACT_CSP, hostAllowed, mutationGuard, originAllowed, parseAllowedHosts, resolveUnder } from '../../src/server/guards.ts';
 import { parseMultipart } from '../../src/server/multipart.ts';
 import type { RunnerClient } from '../../src/server/runner-client.ts';
 
@@ -39,6 +39,18 @@ describe('listArtifacts', () => {
       { file: 'run.json', bytes: 2 },
       { file: 'logs/proxy-access.log', bytes: 3 },
     ]);
+  });
+});
+
+describe('parseAllowedHosts', () => {
+  it('turns what an operator may write into what a browser sends as Host', () => {
+    const bad: string[] = [];
+    const list = ' QA.example.com, https://b.test/, c.test:443, d.test:80, e.test:8443, http://[::1]:7070,, a b, f.test/x, *.g.test';
+    assert.deepEqual(
+      parseAllowedHosts(list, (e) => bad.push(e)),
+      ['qa.example.com', 'b.test', 'c.test', 'd.test', 'e.test:8443', '[::1]:7070'],
+    );
+    assert.deepEqual(bad, ['a b', 'f.test/x', '*.g.test']);
   });
 });
 
@@ -115,7 +127,11 @@ describe('resolveModel / stubScriptText', () => {
   });
   it('writes a default stub script, honours a supplied one, ignores real providers', () => {
     assert.match(stubScriptText({ model: 'stub', instructions: 'x', start_url: 'http://a' }) ?? '', /"kind": ?"done"/);
-    assert.equal(stubScriptText({ model: 'stub', instructions: 'x', start_url: 'http://a', stub_script: '{"a":1}' }), '{"a":1}\n');
+    assert.equal(
+      stubScriptText({ model: 'stub', instructions: 'x', start_url: 'http://a', stub_script: '{"turns":[]}' }),
+      '{"turns":[]}\n',
+    );
+    assert.throws(() => stubScriptText({ model: 'stub', instructions: 'x', start_url: 'http://a', stub_script: { a: 1 } }), /"turns" list/);
     assert.match(stubScriptText({ model: ' stub', instructions: 'x', start_url: 'http://a' }) ?? '', /"done"/); // resolveModel trims too
     assert.equal(stubScriptText({ model: 'anthropic/x', instructions: 'x', start_url: 'http://a' }), null);
     assert.throws(() => stubScriptText({ model: 'stub', instructions: 'x', start_url: 'http://a', stub_script: 'not json' }), FormError);
@@ -261,7 +277,9 @@ describe('api handler over a real http server', () => {
   afterAll(() => new Promise<void>((r) => server.close(() => r())));
 
   it('rejects a wrong Host with 421', async () => {
-    assert.equal((await api('GET', '/api/runs', { host: 'evil.test:1' })).code, 421);
+    const r = await api('GET', '/api/runs', { host: 'evil.test:1' });
+    assert.equal(r.code, 421);
+    assert.match(r.body, /UI_ALLOWED_HOSTS/);
     assert.equal((await api('GET', '/api/runs')).code, 200);
   });
 

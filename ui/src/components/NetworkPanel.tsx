@@ -1,14 +1,23 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ApiError, apiGet, errorText } from '../lib/api.ts';
-import { domainOf, type NetworkEntry, type NetworkLog, normalizeNetwork, resultOf, SOURCE_NOTE, statusClass } from '../lib/network.ts';
+import {
+  domainOf,
+  isBad,
+  type NetworkEntry,
+  type NetworkLog,
+  normalizeNetwork,
+  resultOf,
+  SOURCE_NOTE,
+  statusClass,
+} from '../lib/network.ts';
 import { startPoll } from '../lib/poll.ts';
-import { toneOf } from '../lib/status.ts';
+import { countOf, toneOf } from '../lib/status.ts';
 import { useTableState } from '../lib/useTableState.ts';
 import { type Column, DataTable } from './DataTable.tsx';
 import { Banner, Panel } from './Panel.tsx';
 import { Tag } from './StatusBadge.tsx';
 
-const STATUS_LABEL: Record<string, string> = { failed: 'failed / blocked', pending: 'no response' };
+const STATUS_LABEL: Record<string, string> = { blocked: 'blocked by run policy', pending: 'no response' };
 
 function Headers({ title, list }: { title: string; list: [string, string][] }) {
   return (
@@ -61,7 +70,7 @@ function CopyUrl({ url }: { url: string }) {
   );
 }
 
-const COLUMNS: Column<NetworkEntry>[] = [
+const columnsFor = (preset: string): Column<NetworkEntry>[] => [
   { key: 'seq', label: '#', value: (e) => e.seq, className: 'mono', searchable: false },
   { key: 'method', label: 'Method', value: (e) => e.method, filter: 'select', className: 'mono' },
   {
@@ -82,7 +91,7 @@ const COLUMNS: Column<NetworkEntry>[] = [
     filter: 'select',
     render: (e) => (
       <Tag value={statusClass(e)} tone={toneOf(statusClass(e))}>
-        {e.status ?? (e.error ? 'ERR' : '—')}
+        {e.blocked ? 'BLOCKED' : (e.status ?? (e.error ? 'ERR' : '—'))}
       </Tag>
     ),
   },
@@ -97,9 +106,9 @@ const COLUMNS: Column<NetworkEntry>[] = [
   {
     key: 'result',
     label: 'Result',
-    value: (e) => resultOf(e),
+    value: (e) => resultOf(e, preset),
     className: 'mono',
-    render: (e) => <span className={e.error ? 'cell-error' : 'cell-sub'}>{resultOf(e)}</span>,
+    render: (e) => <span className={e.blocked || e.error ? 'cell-error' : 'cell-sub'}>{resultOf(e, preset)}</span>,
   },
 ];
 
@@ -108,12 +117,15 @@ export function NetworkPanel({
   runId,
   live,
   active = true,
+  preset = 'limited',
   onSummary,
 }: {
   runId: string;
   live: boolean;
   /** The table is rendered only while its tab is shown. */
   active?: boolean;
+  /** The run's network preset: it says why a request was blocked. */
+  preset?: string;
   /** Reports request/failure counts (tab badge). */
   onSummary?: (s: { requests: number; failed: number }) => void;
 }) {
@@ -121,6 +133,8 @@ export function NetworkPanel({
   const [error, setError] = useState<string | null>(null);
   const [missing, setMissing] = useState(false);
   const [state, setState] = useTableState('net');
+
+  const columns = useMemo(() => columnsFor(preset), [preset]);
 
   const load = useCallback(async () => {
     try {
@@ -144,7 +158,8 @@ export function NetworkPanel({
     return ts.length ? Math.min(...ts) : null;
   }, [log]);
 
-  const failed = useMemo(() => (log?.entries ?? []).filter((e) => e.error || (e.status ?? 0) >= 400).length, [log]);
+  const failed = useMemo(() => (log?.entries ?? []).filter(isBad).length, [log]);
+  const blocked = useMemo(() => (log?.entries ?? []).filter((e) => e.blocked).length, [log]);
   useEffect(() => {
     if (log) onSummary?.({ requests: log.entries.length, failed });
   }, [log, failed, onSummary]);
@@ -153,7 +168,11 @@ export function NetworkPanel({
     <Panel
       title="HTTP requests"
       testId="network-panel"
-      meta={log ? `${log.entries.length} requests · ${failed} failed · source ${log.source}` : undefined}
+      meta={
+        log
+          ? `${countOf(log.entries.length, 'requests')} · ${failed - blocked} failed · ${blocked} blocked · source ${log.source}`
+          : undefined
+      }
       actions={
         <button type="button" className="btn ghost small" onClick={() => void load()}>
           Refresh
@@ -176,7 +195,7 @@ export function NetworkPanel({
               label="HTTP requests"
               noun="requests"
               search="Search URL, method, status…"
-              columns={COLUMNS}
+              columns={columns}
               rows={log.entries}
               rowKey={(e) => e.seq}
               state={state}
@@ -184,7 +203,7 @@ export function NetworkPanel({
               testId="network-table"
               className="network"
               wrapClassName="network-wrap"
-              rowClassName={(e) => (e.error || (e.status ?? 0) >= 400 ? 'row-bad' : '')}
+              rowClassName={(e) => (isBad(e) ? 'row-bad' : '')}
               renderDetail={(e) => (
                 <div className="request-detail">
                   <p className="mono wrap-any">

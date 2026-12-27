@@ -37,7 +37,7 @@ rules() { # $1 = acl prefix, $2 = listening-port acl, $3 = file of host:port lin
     host=${hp%:*}
     port=${hp##*:}
     printf '%s' "$host" | grep -Eq '^(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$' || { echo "gen-squid-conf: invalid host in '$hp'" >&2; exit 1; }
-    printf '%s' "$port" | grep -Eq '^[0-9]{1,5}$' || { echo "gen-squid-conf: invalid port in '$hp'" >&2; exit 1; }
+    printf '%s' "$port" | grep -Eq '^[0-9]{1,5}$' && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { echo "gen-squid-conf: invalid port in '$hp'" >&2; exit 1; }
     case "$host" in '*.'*) host=".${host#??}" ;; esac
     i=$((i + 1))
     printf 'acl %s%d_host dstdomain -n %s\nacl %s%d_port port %s\nhttp_access allow %s %s%d_host %s%d_port\n' \

@@ -47,7 +47,7 @@ describe('loadTestSpec', () => {
     fs.writeFileSync(file, JSON.stringify({ name: 'x', goal: 'y', start_url: 'http://a.test/', allowed_hosts: ['bad host!'] }));
     assert.throws(
       () => loadTestSpec(file),
-      /^Error: Invalid TestSpec .*spec\.json: allowed_hosts\[0\]: invalid allowed_hosts entry \('bad host!'\)$/,
+      /^Error: Invalid TestSpec .*spec\.json: allowed_hosts\[0\]: invalid allowed_hosts entry \(use .*\) \('bad host!'\)$/,
     );
     assert.throws(() => loadTestSpec(path.join(dir, 'none.json')), /Invalid TestSpec .*none\.json: ENOENT/);
   });

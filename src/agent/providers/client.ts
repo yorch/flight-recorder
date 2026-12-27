@@ -2,6 +2,7 @@ import type { Size } from '../../events.ts';
 import { readSecretFile } from '../../secrets.ts';
 import type { CallOptions, ModelClient, ModelReply, NextInput, StructuredInput } from '../contract.ts';
 import { buildUserText, systemPromptFor } from '../prompt.ts';
+import { ProviderHttpError } from './http.ts';
 
 type Usage = ModelReply['usage'];
 
@@ -39,11 +40,13 @@ export interface Completion {
 export abstract class ProviderClient implements ModelClient {
   readonly id: string;
   protected readonly key: string;
+  private readonly keyName: string;
   protected readonly model: string;
   protected readonly fetchFn: typeof fetch;
 
   constructor(provider: string, keyName: string, opts: ProviderOptions) {
     this.model = opts.model;
+    this.keyName = keyName;
     this.id = `${provider}/${opts.model}`;
     this.key = readSecretFile(keyName, opts.secretsDir).trim();
     this.fetchFn = opts.fetchFn ?? fetch;
@@ -53,7 +56,15 @@ export abstract class ProviderClient implements ModelClient {
   protected abstract complete(input: StructuredInput, opts: CallOptions): Promise<Completion>;
 
   async structured(input: StructuredInput, opts: CallOptions = {}): Promise<ModelReply> {
-    const { text, refusal, truncated, usage: u } = await this.complete(input, opts);
+    const {
+      text,
+      refusal,
+      truncated,
+      usage: u,
+    } = await this.complete(input, opts).catch((err) => {
+      if (!(err instanceof ProviderHttpError) || err.status !== 401) throw err;
+      throw new Error(`The API key in secrets/${this.keyName} was rejected (${err.message})`, { cause: err });
+    });
     const usage = { input_tokens: u?.input_tokens ?? 0, output_tokens: u?.output_tokens ?? 0 };
     if (refusal !== undefined) throw new ModelRefusal(`Model refusal: ${refusal.trim() || 'no reason given'}`, usage);
     if (truncated) throw new MalformedReply('Model reply was cut off at the output token limit', usage);

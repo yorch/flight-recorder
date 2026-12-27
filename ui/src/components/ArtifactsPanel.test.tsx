@@ -1,4 +1,4 @@
-import { cleanup, render } from '@testing-library/react';
+import { cleanup, render, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ArtifactsPanel, EgressPanel } from './ArtifactsPanel.tsx';
 
@@ -24,6 +24,7 @@ describe('ArtifactsPanel', () => {
     const view = render(<ArtifactsPanel runId="r1" files={[]} terminal={false} />);
     expect(view.queryByRole('table')).toBeNull();
     expect(view.getByText(/No artifacts yet/)).toBeTruthy();
+    expect(view.queryByRole('link')).toBeNull();
     expect(view.getByText(/Run in progress/)).toBeTruthy();
   });
 
@@ -39,12 +40,16 @@ describe('ArtifactsPanel', () => {
         terminal
       />,
     );
-    const links = view.getAllByRole('link').map((a) => a.textContent);
+    const links = within(view.getByRole('table'))
+      .getAllByRole('link')
+      .map((a) => a.textContent);
     expect(links).toEqual(['final.mp4', 'run.json', 'status.json']);
     expect(view.queryByText('report.html')).toBeNull();
     expect(view.getByText('3.0 MB')).toBeTruthy();
     expect(view.getByText('512 B')).toBeTruthy();
     expect(view.queryByText(/Run in progress/)).toBeNull();
+    expect(view.getByRole('link', { name: /Download all/ }).getAttribute('href')).toBe('/api/runs/r1/evidence.zip');
+    expect(view.getByText(/Check before you share/)).toBeTruthy();
     expect(view.getByRole('link', { name: 'final.mp4' }).getAttribute('href')).toBe('/artifacts/r1/final.mp4');
   });
 });

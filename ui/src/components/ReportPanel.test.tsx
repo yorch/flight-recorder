@@ -1,7 +1,7 @@
 import { cleanup, render } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Report } from '../lib/api.ts';
-import { CriteriaPanel, EndedPanel, VerdictPanel, verdictStats } from './ReportPanel.tsx';
+import { CriteriaPanel, critStatus, EndedPanel, VerdictPanel, verdictStats } from './ReportPanel.tsx';
 
 const report = {
   run_id: 'r',
@@ -70,6 +70,22 @@ describe('VerdictPanel', () => {
 });
 
 describe('CriteriaPanel', () => {
+  it('calls a criterion with a failed check not met, whatever the evaluator says', () => {
+    const c = {
+      id: 'c1',
+      description: 'a',
+      verified: false,
+      evaluator_status: 'MET',
+      evidence: '',
+      screenshots: [],
+      assertions: [{ step_id: 's1', label: 'u', passed: false }],
+    };
+    expect(critStatus(c)).toBe('NOT MET (a check failed)');
+    expect(critStatus({ ...c, evaluator_status: 'NOT_MET' })).toBe('NOT_MET');
+    const v = render(<CriteriaPanel runId="r" report={{ ...report, plan: { title: 't', steps: [], criteria: [c] } }} />);
+    expect(v.getByTestId('criteria-table').querySelector('.tag')?.getAttribute('data-tone')).toBe('bad');
+  });
+
   it('never presents an unproven MET as met', () => {
     const v = render(<CriteriaPanel runId="r" report={report} />);
     const tag = v.getByTestId('criteria-table').querySelectorAll('tbody tr')[2]?.querySelector('.tag');

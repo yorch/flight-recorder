@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import type { Report, ReportCriterion, RunEnd, RunJson } from '../lib/api.ts';
 import { artifactUrl, screenshotUrl } from '../lib/api.ts';
 import { baseName, shotsFromRefs } from '../lib/gallery.ts';
-import { EXIT_HELP, fmtDuration, toneOf } from '../lib/status.ts';
+import { countOf, EXIT_HELP, fmtDuration, toneOf } from '../lib/status.ts';
 import { useTableState } from '../lib/useTableState.ts';
 import { type Column, DataTable } from './DataTable.tsx';
 import { Lightbox } from './Lightbox.tsx';
@@ -10,16 +10,24 @@ import { Panel } from './Panel.tsx';
 import { Tag } from './StatusBadge.tsx';
 
 /** The evaluator can say MET without any recorded check that proves it; such a criterion is not met (§15.5). */
+const checkFailed = (c: ReportCriterion) => c.evaluator_status !== 'NOT_MET' && c.assertions.some((a) => !a.passed);
 export const critStatus = (c: ReportCriterion): string =>
-  c.verified ? 'VERIFIED' : c.evaluator_status === 'MET' ? 'UNVERIFIED (evaluator: MET)' : c.evaluator_status;
-const critTone = (c: ReportCriterion) => toneOf(c.verified ? 'verified' : c.evaluator_status === 'MET' ? 'unverified' : c.evaluator_status);
+  checkFailed(c)
+    ? 'NOT MET (a check failed)'
+    : c.verified
+      ? 'VERIFIED'
+      : c.evaluator_status === 'MET'
+        ? 'UNVERIFIED (evaluator: MET)'
+        : c.evaluator_status;
+const critTone = (c: ReportCriterion) =>
+  toneOf(checkFailed(c) ? 'not_met' : c.verified ? 'verified' : c.evaluator_status === 'MET' ? 'unverified' : c.evaluator_status);
 
 const SEVERITIES = ['high', 'medium', 'low'] as const;
 
 /** Verdict counts for the hero readout. */
 export function verdictStats(report: Report) {
   const crit = report.plan?.criteria ?? [];
-  const met = crit.filter((c) => c.verified).length;
+  const met = crit.filter((c) => c.verified && !checkFailed(c)).length;
   const sev = Object.fromEntries(SEVERITIES.map((s) => [s, report.issues.filter((i) => i.severity === s).length])) as Record<
     (typeof SEVERITIES)[number],
     number
@@ -218,7 +226,10 @@ export function CriteriaPanel({ runId, report }: { runId: string; report: Report
 
   if (!report || (!report.plan && report.issues.length === 0)) return null;
   return (
-    <Panel title="Criteria and issues" meta={`${report.plan?.criteria.length ?? 0} criteria · ${report.issues.length} issues`}>
+    <Panel
+      title="Criteria and issues"
+      meta={`${countOf(report.plan?.criteria.length ?? 0, 'criteria')} · ${countOf(report.issues.length, 'issues')}`}
+    >
       {report.plan && (
         <DataTable
           label="Success criteria"

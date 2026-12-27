@@ -1,6 +1,6 @@
 import { createWriteStream, type WriteStream } from 'node:fs';
 import type { Page, Request } from 'playwright-core';
-import { hostPort, parseAccessLogLine } from './egress.ts';
+import { type AccessLogEntry, hostPort, parseAccessLogLine, targetHostPort } from './egress.ts';
 import { redactDeep } from './secrets.ts';
 
 /** One line of `network.jsonl`: request/response headers only, never bodies (§15.6). */
@@ -21,7 +21,7 @@ export interface NetworkEntry {
 type Pending = { seq: number; t_ms: number; headers_out: Record<string, string> };
 
 const REQ_HEADERS = ['referer', 'content-type', 'accept'];
-const RES_HEADERS = ['content-type', 'content-length'];
+const RES_HEADERS = ['content-type', 'content-length', 'x-squid-error']; // the last one: an answer of the proxy, not of the site
 const pick = (headers: Record<string, string>, names: string[]): Record<string, string> => {
   const out: Record<string, string> = {};
   for (const n of names) if (headers[n]) out[n] = headers[n];
@@ -135,40 +135,50 @@ export interface NetworkEntriesResult {
  * Shapes `network.jsonl` for `GET /api/runs/:id/network` (§16.2), capped at
  * NETWORK_ENTRIES_CAP. Falls back to `logs/proxy-access.log` (`source: 'proxy'`)
  * (browser port only) when the file is missing or yields no entries; `source: 'none'` when neither exists.
+ * `blocked: true` marks a request the proxy refused; over https only its log can tell that from a site that is down.
  */
 export function networkEntries(
   jsonl: string | null | undefined,
   proxyLog: string | null | undefined,
   cap = NETWORK_ENTRIES_CAP,
 ): NetworkEntriesResult {
+  const access = (proxyLog ?? '')
+    .split('\n')
+    .map(parseAccessLogLine)
+    .filter((e) => e !== null && !e.listen.endsWith(`:${AGENT_PROXY_PORT}`)) as AccessLogEntry[]; // the model API tunnel is not browser traffic
+  const isDenied = (e: AccessLogEntry) => e.result.startsWith('TCP_DENIED');
+  const denied = new Set(access.filter(isDenied).map(targetHostPort));
+  const isBlocked = (e: Record<string, unknown>): boolean =>
+    String((e.headers_in as Record<string, unknown> | null)?.['x-squid-error'] ?? '').startsWith('ERR_ACCESS_DENIED') ||
+    (String(e.error).includes('ERR_TUNNEL_CONNECTION_FAILED') && denied.has(hostPort(String(e.url))));
+
   const cdp: Record<string, unknown>[] = [];
   for (const line of (jsonl ?? '').split('\n')) {
     if (!line.trim()) continue;
     try {
       const e = JSON.parse(line) as unknown;
-      if (e !== null && typeof e === 'object' && !Array.isArray(e)) cdp.push(e as Record<string, unknown>);
+      if (e !== null && typeof e === 'object' && !Array.isArray(e)) {
+        const entry = e as Record<string, unknown>;
+        cdp.push(isBlocked(entry) ? { ...entry, blocked: true } : entry);
+      }
     } catch {
       /* partially written trailing line */
     }
   }
   if (cdp.length > 0) return { entries: cdp.slice(0, cap), truncated: cdp.length > cap, source: 'cdp' };
 
-  const proxy: Record<string, unknown>[] = [];
-  for (const line of (proxyLog ?? '').split('\n')) {
-    const e = parseAccessLogLine(line);
-    if (!e || e.listen.endsWith(`:${AGENT_PROXY_PORT}`)) continue; // the model API tunnel is not browser traffic
-    proxy.push({
-      seq: proxy.length,
-      t_ms: Math.round(e.epoch_s * 1000),
-      method: e.method,
-      url: e.url,
-      status: e.status,
-      resource_type: null,
-      ms: null,
-      error: null,
-      squid_result: e.result,
-    });
-  }
+  const proxy = access.map((e, seq) => ({
+    seq,
+    t_ms: Math.round(e.epoch_s * 1000),
+    method: e.method,
+    url: e.url,
+    status: e.status,
+    resource_type: null,
+    ms: null,
+    error: null,
+    squid_result: e.result,
+    ...(isDenied(e) && { blocked: true }),
+  }));
   if (proxy.length > 0) return { entries: proxy.slice(0, cap), truncated: proxy.length > cap, source: 'proxy' };
   return { entries: [], truncated: false, source: 'none' };
 }

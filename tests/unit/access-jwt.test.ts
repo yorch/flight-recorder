@@ -90,6 +90,22 @@ describe('verifyAccessJwt', () => {
     assert.equal(verifyAccessJwt(`${noneHeader}.${p}.`, jwks, opts), null);
   });
 
+  it('tells the operator why, without quoting the assertion', () => {
+    const why = (token: string, over = {}) => {
+      let reason = '';
+      const onReject = (r: string) => {
+        reason = r;
+      };
+      assert.equal(verifyAccessJwt(token, jwks, { teamDomain: TEAM, aud: AUD, now: NOW, onReject, ...over }), null);
+      return reason;
+    };
+    assert.match(why(mint({ exp: 1 })), /expired/);
+    assert.match(why(mint({ aud: ['evil'] })), /another application \(check GATE_ACCESS_AUD\)$/);
+    assert.match(why(mint({ iss: 'https://evil' })), /another team/);
+    assert.match(why(mint({}, { kid: 'evil' })), /not one of the team's keys/);
+    assert.match(why('x'), /not a JWT/);
+  });
+
   it('rejects garbage and truncated input', () => {
     for (const bad of ['', 'a.b', 'a.b.c', 'not-a-jwt', '....']) assert.equal(verifyAccessJwt(bad, jwks, opts), null);
   });

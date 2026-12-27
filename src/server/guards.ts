@@ -7,6 +7,22 @@ export function hostAllowed(host: string | undefined, allowed: string[]): boolea
   return allowed.includes(host.trim().toLowerCase());
 }
 
+/**
+ * UI_ALLOWED_HOSTS: names as an operator may write them, to the form a browser sends as `Host`:
+ * lower case, no scheme, and no port when it is the default one (443 behind a tunnel, or 80).
+ */
+export function parseAllowedHosts(list: string, onBad: (entry: string) => void = () => {}): string[] {
+  const out: string[] = [];
+  for (const entry of list.split(',').map((h) => h.trim())) {
+    if (!entry) continue;
+    const m = /^(?:https?:\/\/)?([a-z0-9.-]+|\[[0-9a-f:]+\])(:\d+)?\/?$/i.exec(entry);
+    if (m && URL.canParse(`http://${m[1]}${m[2] ?? ''}`))
+      out.push(`${m[1]}${/^:(80|443)$/.test(m[2] ?? '') ? '' : (m[2] ?? '')}`.toLowerCase());
+    else onBad(entry);
+  }
+  return out;
+}
+
 /** Origin's host:port must be one of the localhost publishers. */
 export function originAllowed(origin: string | undefined, allowed: string[]): boolean {
   if (!origin) return false;

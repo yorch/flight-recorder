@@ -12,6 +12,7 @@ import { createRunStore } from './run-store.ts';
 import type { RunnerClient } from './runner-client.ts';
 import { type SseTiming, serveEvents } from './sse.ts';
 import { serveArtifact, serveSpa } from './static.ts';
+import { sendZip } from './zip.ts';
 
 export interface ServerDeps {
   dataDir: string;
@@ -77,6 +78,10 @@ export function createApiHandler(deps: ServerDeps) {
     if (req.method === 'GET') {
       if (!sub) return json(res, 200, await store.detail(id));
       if (sub === 'events') return serveEvents(res, store, id, deps.sse);
+      if (sub === 'evidence.zip') {
+        if (!(await store.detail(id)).terminal) throw new HttpError(409, 'the run has not finished yet');
+        return sendZip(res, store.artDir(id), id);
+      }
       if (sub === 'screenshots') {
         store.requireRunDir(id);
         return json(res, 200, { screenshots: listScreenshots(store.artDir(id)) });
@@ -101,7 +106,10 @@ export function createApiHandler(deps: ServerDeps) {
   const route = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const allowed = deps.allowedHosts();
     if (!hostAllowed(req.headers.host, allowed))
-      return json(res, 421, { error: 'misdirected request', hint: `Host must be one of: ${allowed.join(', ')}` });
+      return json(res, 421, {
+        error: 'misdirected request',
+        hint: `This console answers to: ${allowed.join(', ')}. To open it under another name, add that name to UI_ALLOWED_HOSTS and restart it.`,
+      });
     const guard = mutationGuard(req.method, req.headers, allowed);
     if (guard !== 'ok') return json(res, 403, { error: guard === 'bad-origin' ? 'origin not allowed' : 'content type not allowed' });
     if (req.method !== 'GET' && req.method !== 'POST') return json(res, 405, { error: 'method not allowed' });
@@ -118,7 +126,7 @@ export function createApiHandler(deps: ServerDeps) {
     if (p === '/api/models' && get) return json(res, 200, { models: models() });
     if (p === '/api/secrets' && get) return json(res, 200, { secrets: secretNames() });
     if (p === '/api/health' && get) return json(res, 200, { ok: true });
-    const run = /^\/api\/runs\/([^/]+)(?:\/(approve|reject|cancel|rerun|events|screenshots|network))?$/.exec(p);
+    const run = /^\/api\/runs\/([^/]+)(?:\/(approve|reject|cancel|rerun|events|screenshots|network|evidence\.zip))?$/.exec(p);
     if (run) return runRoute(req, res, run[1], run[2]);
     if (p.startsWith('/api/') || !get) return json(res, 404, { error: 'not found' });
 

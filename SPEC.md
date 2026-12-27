@@ -395,7 +395,7 @@ rules() { # $1 = acl prefix, $2 = listening-port acl, $3 = file of host:port lin
     host=${hp%:*}
     port=${hp##*:}
     printf '%s' "$host" | grep -Eq '^(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$' || { echo "gen-squid-conf: invalid host in '$hp'" >&2; exit 1; }
-    printf '%s' "$port" | grep -Eq '^[0-9]{1,5}$' || { echo "gen-squid-conf: invalid port in '$hp'" >&2; exit 1; }
+    printf '%s' "$port" | grep -Eq '^[0-9]{1,5}$' && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { echo "gen-squid-conf: invalid port in '$hp'" >&2; exit 1; }
     case "$host" in '*.'*) host=".${host#??}" ;; esac
     i=$((i + 1))
     printf 'acl %s%d_host dstdomain -n %s\nacl %s%d_port port %s\nhttp_access allow %s %s%d_host %s%d_port\n' \
@@ -1008,8 +1008,17 @@ export class AssertionFailure extends Error {}
 export function navigationError(url: string, status: number | null, headers: Record<string, string> = {}): string | null {
   if (status === null || status < 400) return null;
   const proxy = headers['x-squid-error'];
+  if (proxy?.startsWith('ERR_ACCESS_DENIED')) return blockedNavigation(url);
   return `Navigation to ${url} returned HTTP ${status}${proxy ? ` (proxy error: ${proxy})` : ''}`;
 }
+
+const blockedNavigation = (url: string): string => `${url} was blocked by this run's network setting`;
+
+/** Over https a refusal of the proxy reaches the page as a failed tunnel, without a reason. */
+const tunnelError = (url: string, err: unknown): unknown =>
+  String(err).includes('ERR_TUNNEL_CONNECTION_FAILED')
+    ? new Error(`${url} could not be reached: it is blocked by this run's network setting, or the site is down`)
+    : err;
 
 type StepMeta = { step_id: string; label: string; action: ActionKind; mode: ActionMode; plan_step?: string | null };
 type AriaRole = Parameters<Page['getByRole']>[0];
@@ -1021,6 +1030,7 @@ type Act = <T>(work: () => Promise<T>, completes?: boolean) => Promise<T>;
 
 const ACTION_MAX_MS = 60_000; // above every timeout inside an action; bounds calls that have none (mouse, keyboard)
 const ASSERT_TIMEOUT_MS = 5_000;
+const TARGET_TIMEOUT_MS = 10_000; // the agent saw the element a moment ago
 const POLL_MS = 100;
 const KEY_DELAY_MS = 40;
 const TYPING_MS = 15_000; // a long text is typed faster, so that it fits here
@@ -1159,12 +1169,19 @@ export class InteractionEngine {
 
   /** Scrolls the element into view, logs its on-screen box, and optionally glides the cursor to it. */
   private async target(stepId: string, el: Locator, glide: boolean): Promise<void> {
-    await el.scrollIntoViewIfNeeded();
+    await el.scrollIntoViewIfNeeded({ timeout: TARGET_TIMEOUT_MS });
     const box = await el.boundingBox();
     if (!box) throw new Error('Element has no bounding box (not visible)');
     const point = { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
     if (this.isOpen(stepId)) this.log.emit({ type: 'ACTION_TARGET', step_id: stepId, point, box });
     if (glide) await this.cursor.glideTo(point);
+  }
+
+  /** The element a ref of the last snapshot stands for. One that is gone fails at once instead of waiting for it. */
+  private async byRef(ref: string): Promise<Locator> {
+    const el = this.page.getByRef(ref);
+    if ((await el.count()) === 0) throw new Error(`Element ${ref} is no longer on the page`);
+    return el;
   }
 
   private async pointAt(stepId: string, raw: Point): Promise<Point> {
@@ -1176,8 +1193,12 @@ export class InteractionEngine {
 
   navigate(stepId: string, label: string, url: string, planStep?: string | null) {
     return this.step({ step_id: stepId, label, action: 'navigate', mode: 'PAGE', plan_step: planStep ?? null }, async (act) => {
-      if (!this.isAllowedUrl(url)) throw new Error(`URL not in allowlist: ${url}`);
-      const res = await act(() => this.page.goto(url, { waitUntil: 'load' }));
+      if (!this.isAllowedUrl(url)) throw new Error(`${url} is not a site this test may open (start URL and allowed origins)`);
+      const res = await act(() =>
+        this.page.goto(url, { waitUntil: 'load' }).catch((err) => {
+          throw tunnelError(url, err);
+        }),
+      );
       const err = res && navigationError(url, res.status(), res.headers());
       if (err) throw new Error(err);
     });
@@ -1185,7 +1206,7 @@ export class InteractionEngine {
 
   click(stepId: string, label: string, ref: string, planStep?: string | null) {
     return this.step({ step_id: stepId, label, action: 'click', mode: 'ELEMENT', plan_step: planStep ?? null }, async (act) => {
-      const el = this.page.getByRef(ref);
+      const el = await this.byRef(ref);
       await this.target(stepId, el, true);
       await act(() => el.click());
     });
@@ -1209,7 +1230,7 @@ export class InteractionEngine {
     planStep?: string | null,
   ) {
     return this.step({ step_id: stepId, label, action: 'type', mode: 'ELEMENT', plan_step: planStep ?? null }, async (act) => {
-      const el = this.page.getByRef(ref);
+      const el = await this.byRef(ref);
       const value = resolve ? await resolve(el) : text;
       await this.target(stepId, el, true);
       await act(() => el.click(), false);
@@ -1304,7 +1325,7 @@ export class InteractionEngine {
   upload(stepId: string, label: string, ref: string, resolvePaths: () => string[], planStep?: string | null) {
     return this.step({ step_id: stepId, label, action: 'upload', mode: 'ELEMENT', plan_step: planStep ?? null }, async (act) => {
       const absPaths = resolvePaths(); // validation errors land inside the ACTION pair
-      const el = this.page.getByRef(ref);
+      const el = await this.byRef(ref);
       await this.target(stepId, el, true);
       const isFileInput = await el.evaluate((e) => e instanceof HTMLInputElement && e.type === 'file');
       if (isFileInput) {
@@ -1376,7 +1397,7 @@ export interface SecretBinding {
 }
 ```
 
-The schema is strict, so a mistake fails the run before it starts: unknown keys, an empty `expect`, an invalid `matches` pattern, secret names outside `[A-Za-z0-9_]+` and platform keys (§6.5) are rejected. Origins are normalised to the form `location.origin` reports (lower case, no default port, no trailing slash).
+The schema is strict, so a mistake fails the run before it starts: unknown keys, an empty `expect`, an invalid `matches` pattern, secret names outside `[A-Za-z0-9_]+` and platform keys (§6.5) are rejected. Ports are 1–65535. Origins are normalised to the form `location.origin` reports (lower case, no default port, no trailing slash).
 
 Secret values are read from `/run/secrets/<NAME>` (a read-only mount of `./secrets/`), never from environment variables.
 
@@ -1495,8 +1516,8 @@ export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
     log.emit({ type: 'THINKING_END', step_id: stepId });
 
     if (!parsed.success) {
-      history.push({ step_id: stepId, result: 'FAILED', error: `Invalid action: ${parsed.error.message}` });
-      if (++failures >= MAX_CONSECUTIVE_FAILURES) return { claimed: 'FAILED', summary: 'Agent produced invalid actions' };
+      history.push({ step_id: stepId, result: 'FAILED', error: `Invalid action: ${errorText(parsed.error)}` });
+      if (++failures >= MAX_CONSECUTIVE_FAILURES) return giveUp();         // names the last action and its error
       continue;
     }
     const { action } = parsed.data;
@@ -1509,7 +1530,7 @@ export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
     } catch (err) {
       if (err instanceof AssertionFailure) return { claimed: 'FAILED', summary: `${action.label}: ${err.message}`, assertionFailed: true };
       history.push({ step_id: stepId, action, result: 'FAILED', error: redact(String(err)) });
-      if (++failures >= MAX_CONSECUTIVE_FAILURES) return { claimed: 'FAILED', summary: `Gave up after ${failures} consecutive failed actions` };
+      if (++failures >= MAX_CONSECUTIVE_FAILURES) return giveUp();
     }
   }
   return { claimed: 'FAILED', summary: 'Step budget exhausted' };
@@ -1518,7 +1539,8 @@ export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
 
 Rules:
 
-- **Action errors** (stale ref, timeout, invalid point, disallowed secret use) go back to the agent in `history` so it can retry. Three consecutive failures fail the run.
+- **Action errors** (stale ref, timeout, invalid point, disallowed secret use) go back to the agent in `history` so it can retry. Three consecutive failures fail the run, with a summary that names the last action and its error in plain words. A ref that is no longer on the page fails at once, and one whose element cannot be scrolled into view fails after 10 s.
+- **Plan step:** when a failed check or three failed actions end the run, the plan step the agent was in is recorded as `FAILED`, with that summary as its note.
 - **Assertion failures** (`assert_visible`, `assert_text` or `assert_url` whose check ran and was false, or `assert_visual` with `FAILED`) end the run immediately. An assertion that could not be checked (ambiguous name, invalid pattern) is an ordinary action error and is not recorded as a failed assertion.
 - **Unusable replies** (cut off, empty, not JSON, or not matching the schema) count as invalid actions, so they share the three-failure limit.
 - **Budgets:** `max_steps`, `timeout_s` and `max_model_tokens` are enforced by `budget`. Exceeding one fails the run with a summary naming the budget. Tokens and time are checked after every model reply as well, so the turn that crosses a limit does not count, not even a `done`.
@@ -1980,7 +2002,7 @@ All are optional. Compose sets the orchestrator's own variables (§2.5).
 | Console (§16.2) | `PORT`, `BIND` | `7070`, `127.0.0.1` |
 | | `RUNNER_URL` | `http://127.0.0.1:7071` |
 | | `DATA_DIR`, `ARTIFACTS_DIR`, `UI_DIST` | `./data`, `./artifacts`, `./ui/dist` |
-| | `UI_ALLOWED_HOSTS` | extra accepted `Host` values, comma-separated `host:port` |
+| | `UI_ALLOWED_HOSTS` | extra accepted `Host` values, comma-separated: a host name for a tunnel on port 443, `host:port` otherwise; a scheme or a default port is dropped, and an entry that is not a host is logged and ignored |
 | `docker-compose.ui.yml` | `UI_UID`, `UI_GID` | `1000`: user of the console container (§16.1, file ownership) |
 | Runner, console, gate | `SECRETS_DIR` | `./secrets`; the console prefers `/run/secrets` when it exists |
 | Runner, `run-test.sh` | `COMPOSE_OVERLAYS` | extra compose files, space-separated |
@@ -1990,7 +2012,7 @@ All are optional. Compose sets the orchestrator's own variables (§2.5).
 | Orchestrator | `AGENT_IMAGE_TIER` | `high` or `standard` (§6.7) |
 | `scripts/ui-gate.ts` | `GATE_BIND`, `GATE_UPSTREAM` | `127.0.0.1:7072`, `127.0.0.1:7070` |
 | | `GATE_USER`, `GATE_PASSWORD` | `admin`; the password defaults to `secrets/UI_TOKEN`, generated on first start |
-| | `GATE_ACCESS_TEAM_DOMAIN`, `GATE_ACCESS_AUD` | accept a signed Cloudflare Access assertion instead of basic auth |
+| | `GATE_ACCESS_TEAM_DOMAIN`, `GATE_ACCESS_AUD` | accept a signed Cloudflare Access assertion instead of basic auth. Only one of the two is an error (exit 2). A refused login is logged with its reason, each reason at most once a minute |
 | | `GATE_ACCESS_JWKS_URL` | overrides the team's key URL (tests) |
 
 ### Parallelism
@@ -2132,7 +2154,7 @@ GitHub Actions mirrors the gate table; the workflows are the enforcement, the co
 
 Notes:
 
-- The orchestrator runs as `node` (uid 1000) and creates its own `./artifacts/<run_id>` (§9: the directory must not exist yet). `scripts/run-test.sh` and the runner therefore pre-create the **artifacts root** `0777`; on a Linux host the bind mount otherwise belongs to a different uid and the container cannot create the run directory (Docker Desktop's permissive mounts hide this).
+- The orchestrator runs as `node` (uid 1000) and creates its own `./artifacts/<run_id>` (§9: the directory must not exist yet). `scripts/run-test.sh` and the runner therefore pre-create the **artifacts root** `0777`; on a Linux host the bind mount otherwise belongs to a different uid and the container cannot create the run directory (Docker Desktop's permissive mounts hide this). The orchestrator also clears its umask, so that the person whose checkout it is can delete a run without root.
 - The documentation site is **generated, never forked**: `scripts/site/docs.ts` reads `README.md`, `SPEC.md` and `docs/ARCHITECTURE.md`, gives every numbered SPEC heading a stable id (`#s6`, `#s6-6`) and rewrites prose `§N.M` references into links, leaving fenced code and inline code byte-identical. A reference to a section that does not exist fails the build. `AGENTS.md` is deliberately not published.
 - Actions are pinned to commit SHAs; `dependabot` (`.github/dependabot.yml`) bumps them weekly. Every checkout sets `persist-credentials: false`.
 - Runners are pinned to `ubuntu-24.04`, not `ubuntu-latest`: the latter migrates to Ubuntu 26 on 2026-10-19, and Chrome, Docker and ffmpeg behaviour are what the acceptance suite measures. Move the pin deliberately, after a full acceptance run on the new image.
@@ -2237,9 +2259,10 @@ The evaluator can only downgrade a run: its `MET` never passes a criterion witho
   - the plan, with each step's outcome, notes and its chapter's start time in `final.mp4`;
   - the criteria with assertion evidence, evaluator status and screenshot paths;
   - the issues, the conclusions and the egress summary;
+  - the chapters (title, status, start time in `final.mp4`);
   - the artifact paths: `final.mp4`, `raw.mkv`, `chapters.vtt` (each `null` when it was not produced) and the screenshots.
-- **`report.md` and `report.html`** are generated from `report.json`. `report.html` is self-contained: inline CSS and no scripts. It embeds `<video src="final.mp4">` with `<track kind="chapters" src="chapters.vtt">`, plus a screenshot gallery and the egress summary. Without a recording it says "No recording" instead of embedding one. A criterion the evaluator marked `MET` without proving assertion evidence reads `UNVERIFIED (evaluator: MET)`, and each criterion lists its assertions. Chapter times are shown as `m:ss.s`. **Every string is HTML-escaped** (and Markdown-escaped, with newlines collapsed, in `report.md`), because the evaluator's text and page titles are untrusted.
-- **`network.jsonl`.** The browser request/response log written by the session: one JSON object per request — `{seq, t_ms, method, url, resource_type, status, ms, error, headers_out, headers_in}` (plus `cached` when served from a service worker). Headers only; request and response **bodies are never captured**, and every string is redacted before the line is serialised. It is served by `GET /api/runs/:id/network` (§16.2).
+- **`report.md` and `report.html`** are generated from `report.json`. `report.html` is self-contained: inline CSS and no scripts. It embeds `<video src="final.mp4">` with `<track kind="chapters" src="chapters.vtt">`, plus a chapter table (browsers refuse the track when the file is opened from disk), a screenshot gallery and the egress summary. Without a recording it says "No recording" instead of embedding one. A criterion the evaluator marked `MET` without proving assertion evidence reads `UNVERIFIED (evaluator: MET)`, one with a failed assertion reads `NOT MET (a check failed)` unless the evaluator already said `NOT_MET`, and each criterion lists its assertions. Both reports warn that the video and screenshots show whatever was typed into visible text fields. Chapter times are shown as `m:ss.s`. **Every string is HTML-escaped** (and Markdown-escaped, with newlines collapsed, in `report.md`), because the evaluator's text and page titles are untrusted.
+- **`network.jsonl`.** The browser request/response log written by the session: one JSON object per request — `{seq, t_ms, method, url, resource_type, status, ms, error, headers_out, headers_in}` (plus `cached` when served from a service worker). Headers only (a fixed list, with `x-squid-error` marking an answer of the proxy); request and response **bodies are never captured**, and every string is redacted before the line is serialised. It is served by `GET /api/runs/:id/network` (§16.2).
 
 ## 16. Control Plane and Web UI
 
@@ -2268,7 +2291,7 @@ The evaluator can only downgrade a run: its `MET` never passes a criterion witho
 - **Validation.** `run_id` must match `^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$`, and paths are resolved and checked to stay under `./data/requests`. `spec.json` is validated with the TestSpec schema, and the model provider must be `anthropic`, `openai` or `stub`. Platform keys (`*_API_KEY`, `RUNNER_TOKEN`, `UI_TOKEN`) are refused as run credentials, and so is a run whose secret files or provider key are missing.
 - **State directory.** `RUNNER_STATE_DIR` (default `./.runner`, mode 0700, gitignored, never mounted into the ui container and never inside `./data`) holds one directory per run: `state.json`, the validated request copy (`input/`), `compose.run.yml` and `runner.log`. The ui container can write to `./data` at any time, so the runner copies the request first, refuses links and special files, then validates and mounts only the copy. The copy and the overlay are deleted after teardown; the 500 newest finished records are kept. A pid file allows one runner per state directory.
 - **Restarts.** Runs that were starting or running when the runner stopped are finalised with an `error`, and their containers are removed before their slot is reused. Queued runs resume in order (`QUEUED_ON_RESTART` in `src/runner/manager.ts`; `'cancel'` ends them instead). Compose projects without a record are left alone, because `scripts/run-test.sh` uses the same project names. SIGINT, SIGTERM and SIGHUP cancel the running runs and wait for their teardown.
-- **Failure evidence.** When a run exits non-zero, the output of `up` or the last 200 lines of the containers' logs are saved to `runner.log` before teardown, with every value in `./secrets` redacted. `log_tail` is its end.
+- **Failure evidence.** When a run exits non-zero, the output of `up` or the end of the containers' logs (proxy and browser first, without Chrome's D-Bus noise, then the last 200 lines of the orchestrator) are saved to `runner.log` before teardown, with every value in `./secrets` redacted. `log_tail` is its end.
 - **Launching.** It runs the fixed `docker compose` invocation from `scripts/run-test.sh` without a shell and with no caller-supplied command or compose file. Each docker client runs in its own process group, so Ctrl-C on the runner does not kill it. Ids and exit codes are read from stdout only, because docker prints warnings on stderr.
 - **Queueing.** A FIFO queue with `MAX_CONCURRENT_RUNS` (default 2). Cancelling a queued run removes it from the queue; cancelling a starting run aborts `up` (and its image build) and then tears down; cancelling a running run writes `control/cancel` (the orchestrator stops at its next step with `CANCELLED`), then runs `down -v` after 30 s. A cancel that arrives after the orchestrator finished changes nothing. Every run ends with `down -v`, retried up to three times and again at the next runner start.
 - **Compose changes.** The run's input copy is mounted read-only at `/run-input` in the orchestrator (the proxy gets only `spec.json`), and its control directory read-only at `/control` in the orchestrator. `TEST_FILE=/run-input/spec.json`. `/run/secrets` holds only the secret files the TestSpec names plus the provider's key.
@@ -2281,11 +2304,12 @@ Node 26 with `node:http`. It serves the built SPA and a JSON API. `api.ts` only 
 | Method and path | Purpose |
 |---|---|
 | `GET /api/runs` | All runs, newest first, with steps and token counts. Each row carries the merged `status` and `terminal` (below). Costs at most one runner call (`GET /runs`), and none when every run has a `run.json`. |
-| `POST /api/runs` | Create a run from the form: title, instructions, start URL, model, credentials, extra hosts/origins, budgets, `review_plan`, assets, and an optional `stub_script` (saved to `stub/script.json` for stub runs). Extra origins add to the start URL's origin, which is always allowed. Text fields are taken as typed, never parsed. Uploads are `multipart/form-data`, at most 20 files of up to 25 MB each, with names sanitised to `[A-Za-z0-9._-]`; two names that become equal (ignoring case) are a 400. Writes the request dir, then calls the runner. If the runner refuses or cannot be reached (502), the request dir is removed; if it does not answer and its state cannot be queried either (504), the dir stays because the run may still start. |
+| `POST /api/runs` | Create a run from the form: title, instructions, start URL, model, credentials, extra hosts/origins, budgets, `review_plan`, assets, and an optional `stub_script` (saved to `stub/script.json` for stub runs). Extra origins add to the start URL's origin, which is always allowed. Text fields are taken as typed, never parsed. Uploads are `multipart/form-data`, at most 20 files of up to 25 MB each, with names sanitised to `[A-Za-z0-9._-]`; two names that become equal (ignoring case) are a 400. Unknown fields, an asset name without an uploaded file, a start URL with a user name or password, and a stub script without a `turns` list of `{ action: { kind } }` are 400s too. The fields are listed below. Writes the request dir, then calls the runner. If the runner refuses or cannot be reached (502), the request dir is removed; if it does not answer and its state cannot be queried either (504), the dir stays because the run may still start. |
 | `GET /api/runs/:id` | Merged `display_status` and `terminal`; `runner_state`, `runner_error`, `runner_exit_code`, `runner_log_tail`; request, spec, `status` (the raw `status.json`), `run` (`run.json`), plan, evaluation, report, an events summary and a `progress` snapshot. |
 | `GET /api/runs/:id/events` | Server-sent events: tail of `events.jsonl` plus `status.json` changes and `progress` snapshots (`retry: 3000`, a `: ping` comment every 20 s). The stream ends with a `done` event carrying `run.json` once it parses, or `{ status, error, exit_code, synthetic: true }` for a run that ended without one. |
 | `GET /api/runs/:id/screenshots` | Screenshot file names (for the live view and gallery). |
-| `GET /api/runs/:id/network` | Entries from `network.jsonl` (`source: 'cdp'`, capped at 5000 with a `truncated` flag), falling back to the browser port's lines of the proxy access log (`source: 'proxy'`) when it is missing or empty; `source: 'none'` when neither exists. |
+| `GET /api/runs/:id/network` | Entries from `network.jsonl` (`source: 'cdp'`, capped at 5000 with a `truncated` flag), falling back to the browser port's lines of the proxy access log (`source: 'proxy'`) when it is missing or empty; `source: 'none'` when neither exists. An entry the proxy refused has `blocked: true`; over https that is known once the run's proxy log is saved, at the end. |
+| `GET /api/runs/:id/evidence.zip` | Every artifact file of a finished run, uncompressed, under `<run_id>/`; symbolic links are left out. 409 while the run is going, 404 without files, 413 past 4 GB. |
 | `POST /api/runs/:id/approve` | `{ plan? }`; writes `control/approval.json`. 409 unless the run's status is `awaiting_approval`, and when the plan was already approved or rejected: the first decision stands. |
 | `POST /api/runs/:id/reject` | Writes a reject decision. Same 409. |
 | `POST /api/runs/:id/cancel` | Cancels through the runner; 409 when the runner has no record of the run. |
@@ -2293,6 +2317,20 @@ Node 26 with `node:http`. It serves the built SPA and a JSON API. `api.ts` only 
 | `GET /api/models` | Providers whose key files exist, with suggested model ids. |
 | `GET /api/secrets` | Names only of files in `./secrets` (excluding the reserved platform keys: `*_API_KEY`, `RUNNER_TOKEN`, `UI_TOKEN`, which are also refused as credentials). Values are never returned. |
 | `GET /artifacts/:id/*` | Read-only artifact files with single-range `bytes=` support, which `<video>` needs because ffmpeg writes the moov atom at the end of `final.mp4`. |
+
+**Create-run fields** (JSON, or multipart fields with JSON text for the structured ones):
+
+| Field | Value |
+|---|---|
+| `instructions`, `start_url`, `model` | required strings; `model` is `<provider>/<id>` or `stub` |
+| `title` | string, shown for the run |
+| `allowed_origins`, `allowed_hosts` | list, or comma-separated text (§6.1) |
+| `credentials` | list of `{ name, input_types, origins? }` |
+| `max_steps`, `timeout_s`, `max_model_tokens` | numbers, at the top level or inside `budgets` |
+| `review_plan`, `approval_timeout_s` | boolean, seconds |
+| `network` | `limited` (default), `full` or `offline` |
+| `assets` | the uploaded files (multipart only) |
+| `stub_script` | script object for the `stub` model |
 
 **Merged run state.** The merged status (`status` in list rows, `display_status` in the run detail) is, in order: the `run.json` status; `ERROR` or `CANCELLED` for a run that ended without a result, as the runner reports it or as `ended.json` in the request directory remembers it (written the first time the control plane sees such an end, for which it looks every 30 s, so a stopped runner or a lost record changes nothing); the `status.json` phase; the runner state; `submitted`. `terminal` is true when `run.json` exists, when the runner reports `exited` or `cancelled`, or when the runner answers but does not know a run older than 60 s. A phase left behind by a killed orchestrator therefore never keeps a run alive, and an unreachable runner alone never ends one. The list and the detail carry `runner_reachable` (`null` in the list when no unfinished run made it ask), and the console says so when it is `false`.
 
@@ -2303,7 +2341,7 @@ Node 26 with `node:http`. It serves the built SPA and a JSON API. `api.ts` only 
 **Security (localhost-only, no login):**
 
 - The server is published only on `127.0.0.1:7070`.
-- Every request's `Host` header must be `localhost:7070`, `127.0.0.1:7070` or `[::1]:7070`, which blocks DNS rebinding. Operators reaching the UI through a forward or tunnel can extend the list with `UI_ALLOWED_HOSTS` (comma-separated `host:port`), passed through `docker-compose.ui.yml`.
+- Every request's `Host` header must be `localhost:7070`, `127.0.0.1:7070` or `[::1]:7070`, which blocks DNS rebinding. Operators reaching the UI through a forward or tunnel can extend the list with `UI_ALLOWED_HOSTS` (§10; the 421 answer names it), passed through `docker-compose.ui.yml`.
 - Mutating requests need `Origin` matching one of those hosts and a JSON or multipart content type, which blocks CSRF.
 - Artifacts are served with `Content-Security-Policy: sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'`, `X-Content-Type-Options: nosniff`, and path-traversal checks. Videos (`.mp4`, `.mkv`, `.webm`) get the same policy without `sandbox`, because in a sandbox's opaque origin Chrome's player cannot load the very file it was opened for. `<run_id>/report.html` alone gets `sandbox allow-same-origin` (plus `base-uri 'none'; form-action 'none'`), because Chrome will not load its chapters track into an opaque origin. Scripts stay disabled there by both the sandbox and `default-src 'none'`; `allow-scripts` must never be added to it.
 - The SPA is served with a self-only CSP including `frame-ancestors 'none'`, and `X-Frame-Options: DENY`, so another site cannot overlay its buttons.
@@ -2313,19 +2351,21 @@ Node 26 with `node:http`. It serves the built SPA and a JSON API. `api.ts` only 
 
 - **Runs list:** status badges (queued, planning, awaiting approval, running, evaluating, passed, failed, unverified, cancelled, error), title, model, created, duration, steps and tokens. Filterable, auto-refreshing. A run that ended without a result shows as `error` (or `cancelled`), like one whose `run.json` says `ERROR`. An `error` counts under Needs attention and not in the pass rate, which is passed / (passed + failed).
 - **New run:** the form from §16.2, including the `network` egress preset. "Review plan before executing" is off by default. The form checks URLs, hosts, origins, numbers and the file limits before sending, marks the invalid field, and shows server errors next to the submit button. It cannot be submitted until the model list has loaded. The first model with a configured key is preselected; `stub` (labelled "test only, no AI") only when there is none.
+  Extra origins are explained as sites the test may open and extra hosts as servers those pages load from; `offline` warns that the start page is blocked too.
 - **Live progress:** while a run is non-terminal the detail view shows everything the harness knows, updating over SSE: the current phase and plan step, each plan step's status, the rolling agent step log (step id, action kind, label, result), the latest observation screenshot, a compact event timeline, and counters (elapsed time, steps, model tokens). The `progress` snapshot — `{ phase, plan_step, step_id, plan_steps, steps, latest_screenshot, counters: { elapsed_s, steps, tokens }, events }` — is derived from `status.json`, `plan.json`, `events.jsonl`, `agent/transcript.jsonl` (model token usage) and the screenshots directory.
 - **Run detail:**
   - live phase and current plan step via SSE, with the latest screenshot;
   - the plan, with per-step status; while `awaiting_approval` it comes first (instead of the feed and telemetry) and is editable, with Approve, Reject and "Reset to original", and a countdown to the approval timeout (`status.json` `updated_at` + `approval_timeout_s`, default 1800 s);
   - for a run that ended without `run.json`: a panel with the status, exit code, runner error and log tail;
-  - the report: verdict, conclusions, criteria table with evidence, and issues. A criterion the evaluator calls `MET` without proof reads `UNVERIFIED (evaluator: MET)` and is not counted as met;
+  - the report: verdict, conclusions, criteria table with evidence, and issues. A criterion the evaluator calls `MET` without proof reads `UNVERIFIED (evaluator: MET)` and is not counted as met; one with a failed check reads `NOT MET (a check failed)`;
+  - the "Test brief": instructions and start URL, open while the plan awaits approval, collapsed otherwise;
   - the video (`final.mp4` with a clickable chapter list that seeks the player, plus a link to `raw.mkv`);
   - a screenshot gallery grouped by plan step, with a lightbox;
-  - the step timeline, the egress summary and artifact downloads;
+  - the step timeline, the request log, where requests blocked by the run's policy are shown apart from failures with the reason, the egress summary and artifact downloads, one by one or as a zip. Evidence and Artifacts say that the screen may show what was typed into visible fields;
   - Cancel and Rerun buttons. Cancel and Reject ask for confirmation (`data-testid="confirm-action"`); Rerun does not. After Cancel the button reads "Cancelling…" until the run ends (offered again after 60 s).
-- **Live connection:** the header says Live, Connecting…, Reconnecting… or Finished. A stream that closes for good (a non-200 answer) is reopened with backoff (1 s to 30 s). The page uses whichever of the SSE and polled `status.json` has the newer `updated_at`. Polls never overlap, GETs time out after 10 s, and polling stops once a finished run has its report (or after five rounds without one). An unknown run id shows "Run not found".
-- **Drafts:** the unsent new-run form and plan edits are kept in `sessionStorage` (per tab; file contents are not stored) and restored without asking.
-- **Accessibility:** each page sets its own title and moves focus to its heading, status changes are announced, single-key shortcuts can be turned off in the shortcuts dialog, and text and control borders meet WCAG AA contrast.
+- **Live connection:** the header says Live, Connecting…, Reconnecting… or Finished. A stream that closes for good (a non-200 answer) is reopened with backoff (1 s to 30 s). The page uses whichever of the SSE and polled `status.json` has the newer `updated_at`. Polls never overlap, GETs time out after 10 s, and polling stops once a finished run has its report (or after five rounds without one). An unknown run id shows "Run not found". A 401 or a redirect from the API means that the login in front of the console has expired: the page says so and asks for a reload.
+- **Drafts:** the unsent new-run form and plan edits are kept in `sessionStorage` (per tab; file contents are not stored) and restored without asking. A restored draft lists the files it had, and cannot be started until each is selected again or removed.
+- **Accessibility:** each page sets its own title and moves focus to its heading, as do Approve, Reject and Cancel; "Reset to original" moves it to the plan title. Status changes are announced, table counts only after a search or filter, single-key shortcuts can be turned off in the shortcuts dialog, and text and control borders meet WCAG AA contrast.
 - **Times** are in the viewer's local time zone, with UTC in the tooltip. Tables render 200 rows at a time.
 
 ### 16.4 Additional Acceptance Criteria

@@ -26,8 +26,17 @@ export class AssertionFailure extends Error {
 export function navigationError(url: string, status: number | null, headers: Record<string, string> = {}): string | null {
   if (status === null || status < 400) return null;
   const proxy = headers['x-squid-error'];
+  if (proxy?.startsWith('ERR_ACCESS_DENIED')) return blockedNavigation(url);
   return `Navigation to ${url} returned HTTP ${status}${proxy ? ` (proxy error: ${proxy})` : ''}`;
 }
+
+const blockedNavigation = (url: string): string => `${url} was blocked by this run's network setting`;
+
+/** Over https a refusal of the proxy reaches the page as a failed tunnel, without a reason. */
+const tunnelError = (url: string, err: unknown): unknown =>
+  String(err).includes('ERR_TUNNEL_CONNECTION_FAILED')
+    ? new Error(`${url} could not be reached: it is blocked by this run's network setting, or the site is down`)
+    : err;
 
 type StepMeta = { step_id: string; label: string; action: ActionKind; mode: ActionMode; plan_step?: string | null };
 type AriaRole = Parameters<Page['getByRole']>[0];
@@ -39,6 +48,7 @@ type Act = <T>(work: () => Promise<T>, completes?: boolean) => Promise<T>;
 
 const ACTION_MAX_MS = 60_000; // above every timeout inside an action; bounds calls that have none (mouse, keyboard)
 const ASSERT_TIMEOUT_MS = 5_000;
+const TARGET_TIMEOUT_MS = 10_000; // the agent saw the element a moment ago
 const POLL_MS = 100;
 const KEY_DELAY_MS = 40;
 const TYPING_MS = 15_000; // a long text is typed faster, so that it fits here
@@ -198,12 +208,19 @@ export class InteractionEngine {
 
   /** Scrolls the element into view, logs its on-screen box, and optionally glides the cursor to it. */
   private async target(stepId: string, el: Locator, glide: boolean): Promise<void> {
-    await el.scrollIntoViewIfNeeded();
+    await el.scrollIntoViewIfNeeded({ timeout: TARGET_TIMEOUT_MS });
     const box = await el.boundingBox();
     if (!box) throw new Error('Element has no bounding box (not visible)');
     const point = { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
     if (this.isOpen(stepId)) this.log.emit({ type: 'ACTION_TARGET', step_id: stepId, point, box });
     if (glide) await this.cursor.glideTo(point);
+  }
+
+  /** The element a ref of the last snapshot stands for. One that is gone fails at once instead of waiting for it. */
+  private async byRef(ref: string): Promise<Locator> {
+    const el = this.page.getByRef(ref);
+    if ((await el.count()) === 0) throw new Error(`Element ${ref} is no longer on the page`);
+    return el;
   }
 
   private async pointAt(stepId: string, raw: Point): Promise<Point> {
@@ -215,8 +232,12 @@ export class InteractionEngine {
 
   navigate(stepId: string, label: string, url: string, planStep?: string | null) {
     return this.step({ step_id: stepId, label, action: 'navigate', mode: 'PAGE', plan_step: planStep ?? null }, async (act) => {
-      if (!this.isAllowedUrl(url)) throw new Error(`URL not in allowlist: ${url}`);
-      const res = await act(() => this.page.goto(url, { waitUntil: 'load' }));
+      if (!this.isAllowedUrl(url)) throw new Error(`${url} is not a site this test may open (start URL and allowed origins)`);
+      const res = await act(() =>
+        this.page.goto(url, { waitUntil: 'load' }).catch((err) => {
+          throw tunnelError(url, err);
+        }),
+      );
       const err = res && navigationError(url, res.status(), res.headers());
       if (err) throw new Error(err);
     });
@@ -224,7 +245,7 @@ export class InteractionEngine {
 
   click(stepId: string, label: string, ref: string, planStep?: string | null) {
     return this.step({ step_id: stepId, label, action: 'click', mode: 'ELEMENT', plan_step: planStep ?? null }, async (act) => {
-      const el = this.page.getByRef(ref);
+      const el = await this.byRef(ref);
       await this.target(stepId, el, true);
       await act(() => el.click());
     });
@@ -248,7 +269,7 @@ export class InteractionEngine {
     planStep?: string | null,
   ) {
     return this.step({ step_id: stepId, label, action: 'type', mode: 'ELEMENT', plan_step: planStep ?? null }, async (act) => {
-      const el = this.page.getByRef(ref);
+      const el = await this.byRef(ref);
       const value = resolve ? await resolve(el) : text;
       await this.target(stepId, el, true);
       await act(() => el.click(), false);
@@ -343,7 +364,7 @@ export class InteractionEngine {
   upload(stepId: string, label: string, ref: string, resolvePaths: () => string[], planStep?: string | null) {
     return this.step({ step_id: stepId, label, action: 'upload', mode: 'ELEMENT', plan_step: planStep ?? null }, async (act) => {
       const absPaths = resolvePaths(); // validation errors land inside the ACTION pair
-      const el = this.page.getByRef(ref);
+      const el = await this.byRef(ref);
       await this.target(stepId, el, true);
       const isFileInput = await el.evaluate((e) => e instanceof HTMLInputElement && e.type === 'file');
       if (isFileInput) {

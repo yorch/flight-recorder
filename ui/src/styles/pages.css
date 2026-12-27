@@ -797,8 +797,35 @@ table.network .col-url {
   gap: var(--s5);
   align-items: start;
 }
-.manifest td:first-child {
-  width: 160px;
+.kv-table {
+  overflow-wrap: anywhere;
+}
+.kv-table .num {
+  white-space: nowrap;
+}
+
+/* What the run was asked to do. */
+.test-brief {
+  padding: var(--s3) var(--s4);
+  border: 1px solid var(--line);
+  border-radius: var(--r2);
+  background: var(--bg-1);
+}
+.test-brief dl {
+  display: grid;
+  gap: var(--s1);
+  margin: var(--s3) 0 0;
+}
+.test-brief dt {
+  color: var(--fg-3);
+  font-size: var(--t-xs);
+}
+.test-brief dd {
+  margin: 0 0 var(--s2);
+}
+.brief-instructions {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 @media (max-width: 1200px) {
@@ -825,6 +852,36 @@ table.network .col-url {
 @media (max-width: 720px) {
   .grid2 {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .panel-head {
+    flex-wrap: wrap;
+  }
+  /* File name and size on one line, what it is below. */
+  .manifest tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    border-bottom: 1px solid var(--line);
+  }
+  .manifest td {
+    border-bottom: 0;
+  }
+  .manifest td:nth-child(2) {
+    grid-area: 2 / 1 / auto / -1;
+    padding-top: 0;
+    color: var(--fg-2);
+  }
+  /* All three input types stay in view; the name wraps instead. */
+  .cred-matrix {
+    table-layout: fixed;
+  }
+  .cred-matrix th:not(:first-child),
+  .cred-matrix td:not(:first-child) {
+    width: 62px;
+    padding-inline: 0;
+    letter-spacing: 0;
+  }
+  .cred-matrix .check {
+    overflow-wrap: anywhere;
   }
   .readouts {
     display: grid;

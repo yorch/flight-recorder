@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTableState } from '../lib/useTableState.ts';
 import { type Column, DataTable, PAGE_ROWS } from './DataTable.tsx';
 
@@ -122,6 +122,32 @@ describe('DataTable', () => {
     expect(v.getByText('detail for beta')).toBeTruthy();
     fireEvent.click(toggle);
     expect(v.queryByText('detail for beta')).toBeNull();
+  });
+
+  it('announces the count after a filter change, not when rows arrive', () => {
+    vi.useFakeTimers();
+    const table = (n: number, q: string) => (
+      <DataTable
+        label="Live"
+        noun="steps"
+        search="Search"
+        columns={columns}
+        rows={rows.slice(0, n)}
+        rowKey={(r) => r.id}
+        state={{ sort: null, q, filters: {} }}
+        onState={() => {}}
+      />
+    );
+    const v = render(table(1, ''));
+    const said = () => v.getByRole('status').textContent;
+    expect(v.getByText('1 step')).toBeTruthy();
+    v.rerender(table(3, ''));
+    act(() => vi.advanceTimersByTime(2000));
+    expect(said()).toBe('');
+    v.rerender(table(3, 'alp'));
+    act(() => vi.advanceTimersByTime(2000));
+    expect(said()).toBe('1 of 3 steps');
+    vi.useRealTimers();
   });
 
   it('renders long tables a page at a time', () => {

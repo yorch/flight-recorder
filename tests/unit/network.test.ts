@@ -69,6 +69,24 @@ describe('networkEntries (GET /api/runs/:id/network shaping)', () => {
     }
   });
 
+  it('marks the requests the proxy refused, and no others', () => {
+    const tunnel = { error: 'net::ERR_TUNNEL_CONNECTION_FAILED', status: null };
+    const jsonl = [
+      cdpLine({ url: 'https://evil.test/x', ...tunnel }),
+      cdpLine({ url: 'https://down.test/x', ...tunnel }),
+      cdpLine({ url: 'http://evil2.test/', status: 403, headers_in: { 'x-squid-error': 'ERR_ACCESS_DENIED 0' } }),
+      cdpLine({ url: 'http://app.test/admin', status: 403 }),
+    ].join('\n');
+    const access = [
+      '1.0 a b:3128 CONNECT evil.test:443 403 TCP_DENIED',
+      '1.0 a b:3128 CONNECT down.test:443 503 TCP_TUNNEL',
+      '1.0 a b:3129 CONNECT down.test:443 403 TCP_DENIED',
+    ].join('\n');
+    const blocked = (r: ReturnType<typeof networkEntries>) => r.entries.map((e) => e.blocked === true);
+    assert.deepEqual(blocked(networkEntries(jsonl, access)), [true, false, true, false]);
+    assert.deepEqual(blocked(networkEntries(null, access)), [true, false]);
+  });
+
   it('caps the proxy fallback too', () => {
     const access = Array.from(
       { length: 6 },

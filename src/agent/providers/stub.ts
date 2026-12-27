@@ -4,6 +4,7 @@ import type { Size } from '../../events.ts';
 import { raceAbort } from '../abort.ts';
 import type { AgentAction } from '../actions.ts';
 import type { CallOptions, ModelClient, ModelReply, NextInput, StructuredInput } from '../contract.ts';
+import { stubScriptProblem } from '../stub-script.ts';
 import { resizedSize, TIER_HIGH, TIER_STANDARD } from './anthropic.ts';
 import { imageSizeOpenAI } from './openai.ts';
 
@@ -34,6 +35,8 @@ export class StubClient implements ModelClient {
 
   constructor(opts: { scriptPath: string; screen: Size }) {
     this.script = JSON.parse(fs.readFileSync(opts.scriptPath, 'utf8')) as StubScript;
+    const problem = stubScriptProblem(this.script);
+    if (problem) throw new Error(problem);
     this.screen = opts.screen;
     this.id = `stub/${opts.scriptPath}`;
   }

@@ -1,4 +1,5 @@
-import { Fragment, type ReactNode, useMemo, useState } from 'react';
+import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { countOf } from '../lib/status.ts';
 import { applyTable, type ColumnSpec, cycleSort, emptyState, facetOptions, isFiltered, type TableState } from '../lib/table.ts';
 
 export interface Column<T> extends ColumnSpec<T> {
@@ -34,6 +35,8 @@ interface Props<T> {
 /** Rows rendered at a time: a 5000-row log would otherwise put ~70,000 nodes in the page. */
 export const PAGE_ROWS = 200;
 
+const ANNOUNCE_MS = 600; // after the last keystroke
+
 const ARIA_SORT = { asc: 'ascending', desc: 'descending' } as const;
 
 /** Sortable, filterable table: header click cycles asc → desc → none; filters sit in a header row. */
@@ -44,6 +47,9 @@ export function DataTable<T>(p: Props<T>) {
   const visible = useMemo(() => applyTable(rows, columns, state, p.haystack), [rows, columns, state, p.haystack]);
   const hasFilters = columns.some((c) => c.filter);
   const filtered = isFiltered(state);
+  const noun = p.noun ?? 'rows';
+  const count = filtered ? `${visible.length} of ${countOf(rows.length, noun)}` : countOf(rows.length, noun);
+  const announcement = useAnnouncement(JSON.stringify([state.q, state.filters]), count);
   const span = columns.length + (p.renderDetail ? 1 : 0);
   const setFilter = (key: string, value: string) => onState({ ...state, filters: { ...state.filters, [key]: value } });
   const toggle = (k: string | number) =>
@@ -66,8 +72,9 @@ export function DataTable<T>(p: Props<T>) {
               onChange={(e) => onState({ ...state, q: e.target.value })}
             />
           )}
-          <span className="table-count" aria-live="polite">
-            {filtered ? `${visible.length} of ${rows.length}` : rows.length} {p.noun ?? 'rows'}
+          <span className="table-count">{count}</span>
+          <span className="sr-only" role="status">
+            {announcement}
           </span>
           {filtered && (
             <button type="button" className="btn small" onClick={() => onState({ ...emptyState(), sort: state.sort })}>
@@ -185,6 +192,23 @@ export function DataTable<T>(p: Props<T>) {
       )}
     </div>
   );
+}
+
+/** Speaks the count when the user changed the search or filters, not each time a live table grows. */
+function useAnnouncement(query: string, count: string): string {
+  const latest = useRef(count);
+  latest.current = count;
+  const spoken = useRef(query);
+  const [text, setText] = useState('');
+  useEffect(() => {
+    if (spoken.current === query) return;
+    const t = window.setTimeout(() => {
+      spoken.current = query;
+      setText(latest.current);
+    }, ANNOUNCE_MS);
+    return () => window.clearTimeout(t);
+  }, [query]);
+  return text;
 }
 
 /** Keeps a filter value from the URL selectable even when no row currently has it. */

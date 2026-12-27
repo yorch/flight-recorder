@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -27,6 +27,7 @@ describe('ui-gate', () => {
   let gate: ChildProcess;
   let gatePort = 0;
   let password = '';
+  let out = '';
   const upstream = http.createServer((req, res) => {
     if (req.url === '/dies') {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -54,13 +55,12 @@ describe('ui-gate', () => {
         GATE_BIND: '127.0.0.1:0',
         GATE_UPSTREAM: `127.0.0.1:${up}`,
         SECRETS_DIR: secrets,
-        GATE_ACCESS_TEAM_DOMAIN: TEAM,
+        GATE_ACCESS_TEAM_DOMAIN: `https://${TEAM}/`, // as copied from the dashboard
         GATE_ACCESS_AUD: AUD,
         GATE_ACCESS_JWKS_URL: `http://127.0.0.1:${keys}/`,
       },
       stdio: ['ignore', 'pipe', 'inherit'],
     });
-    let out = '';
     gatePort = await new Promise<number>((resolve, reject) => {
       gate.on('exit', (code) => reject(new Error(`gate exited ${code}: ${out}`)));
       gate.stdout?.on('data', (c) => {
@@ -131,6 +131,31 @@ describe('ui-gate', () => {
     assert.deepEqual([got?.method, got?.url, got?.body], ['POST', '/api/runs?x=1', '{"a":1}']);
     assert.deepEqual([got?.headers.host, got?.headers.origin], ['qa.example.test', 'https://qa.example.test']);
   });
+
+  it('logs why logins are refused, once per reason', () => {
+    const count = (s: string) => out.split(s).length - 1;
+    assert.equal(count('refused: wrong user name or password'), 1);
+    assert.equal(count('not accepted: its signature is wrong'), 1);
+    assert.equal(count('not accepted: it is for another application'), 1);
+    assert.ok(!out.includes(password));
+  });
+
+  it('refuses half a Cloudflare Access configuration', () => {
+    const start = (env: Record<string, string>) =>
+      spawnSync(process.execPath, [GATE], {
+        env: { PATH: process.env.PATH, SECRETS_DIR: secrets, GATE_BIND: '127.0.0.1:0', ...env },
+        encoding: 'utf8',
+      });
+    for (const env of [
+      { GATE_ACCESS_TEAM_DOMAIN: TEAM },
+      { GATE_ACCESS_AUD: AUD },
+      { GATE_ACCESS_TEAM_DOMAIN: 'x y', GATE_ACCESS_AUD: AUD },
+    ]) {
+      const r = start(env as Record<string, string>);
+      assert.equal(r.status, 2);
+      assert.match(r.stderr, /GATE_ACCESS_TEAM_DOMAIN/);
+    }
+  }, 20_000);
 
   it('lets a valid Access assertion through without a password', async () => {
     assert.equal((await call({ 'cf-access-jwt-assertion': mint() })).code, 201);

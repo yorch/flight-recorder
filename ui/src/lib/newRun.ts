@@ -62,6 +62,32 @@ export const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const HOST = String.raw`(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*`;
 const HOST_RE = new RegExp(`^${HOST}(:[0-9]{1,5})?$`);
 const ORIGIN_RE = new RegExp(`^https?://${HOST}(:[0-9]{1,5})?/?$`);
+const portOk = (s: string): boolean => {
+  const port = /:(\d+)\/?$/.exec(s)?.[1];
+  return port === undefined || (Number(port) >= 1 && Number(port) <= 65535);
+};
+
+function startUrlProblem(url: string): string | null {
+  const origin = originOf(url);
+  if (!origin || !portOk(origin)) return 'Enter a full start URL, such as https://app.example/login.';
+  const { username, password } = new URL(url);
+  return username || password ? 'Remove the user name and password from the start URL. Use credentials to let the agent sign in.' : null;
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+function stubProblem(text: string): string | null {
+  let script: unknown;
+  try {
+    script = JSON.parse(text);
+  } catch {
+    return 'Stub script must be valid JSON.';
+  }
+  const turns = isObject(script) ? script.turns : null;
+  if (!Array.isArray(turns)) return 'Stub script must be an object with a “turns” list, such as {"turns":[{"action":{"kind":"done",…}}]}.';
+  const bad = turns.findIndex((t) => !(isObject(t) && isObject(t.action) && typeof t.action.kind === 'string'));
+  return bad < 0 ? null : `Turn ${bad + 1} of the stub script needs an “action” with a “kind”.`;
+}
 
 /** Problems with the chosen files, as sentences. */
 export function fileProblems(files: readonly { name: string; size: number }[]): string[] {
@@ -86,26 +112,28 @@ export const FIELDS = [
 ] as const;
 export type FieldErrors = Partial<Record<(typeof FIELDS)[number], string>>;
 
-export function validateForm(f: RunFormState, files: readonly { name: string; size: number }[]): FieldErrors {
+/** `lost`: names of files a restored draft had; they must be selected again or dismissed. */
+export function validateForm(f: RunFormState, files: readonly { name: string; size: number }[], lost: readonly string[] = []): FieldErrors {
   const e: FieldErrors = {};
   if (!f.instructions.trim()) e['f-instructions'] = 'Describe the test goal before starting a run.';
-  if (!originOf(f.startUrl)) e['f-start'] = 'Enter a full start URL, such as https://app.example/login.';
+  const badStart = startUrlProblem(f.startUrl);
+  if (badStart) e['f-start'] = badStart;
   if (!f.model) e['f-model'] = 'Choose a model.';
   if (isStub(f.model) && f.stubScript.trim()) {
-    try {
-      JSON.parse(f.stubScript);
-    } catch {
-      e['f-stub'] = 'Stub script must be valid JSON.';
-    }
+    const badStub = stubProblem(f.stubScript);
+    if (badStub) e['f-stub'] = badStub;
   }
-  const badHost = splitList(f.hosts).find((h) => !HOST_RE.test(h));
-  if (badHost) e['f-hosts'] = `“${badHost}” is not a host. Use a name with an optional port, such as cdn.example:443.`;
-  const badOrigin = splitList(f.origins).find((o) => !ORIGIN_RE.test(o));
-  if (badOrigin) e['f-origins'] = `“${badOrigin}” is not an origin. Include the scheme and no path, such as https://sso.example.`;
+  const badHost = splitList(f.hosts).find((h) => !HOST_RE.test(h) || !portOk(h));
+  if (badHost) e['f-hosts'] = `“${badHost}” is not a host. Use a name with an optional port (1–65535), such as cdn.example:443.`;
+  const badOrigin = splitList(f.origins).find((o) => !ORIGIN_RE.test(o) || !portOk(o));
+  if (badOrigin)
+    e['f-origins'] =
+      `“${badOrigin}” is not an origin. Include the scheme and no path, such as https://sso.example; a port must be 1–65535.`;
   if (f.maxSteps.trim() && !(Number.isInteger(Number(f.maxSteps)) && Number(f.maxSteps) > 0))
     e['f-steps'] = 'Max steps must be a whole number above 0.';
   if (f.timeoutS.trim() && !(Number(f.timeoutS) > 0)) e['f-timeout'] = 'Timeout must be a number of seconds above 0.';
   const files_ = fileProblems(files);
+  if (lost.length) files_.unshift(`Select these files again or remove them: ${lost.join(', ')}.`);
   if (files_.length) e['f-assets'] = files_.join(' ');
   return e;
 }
