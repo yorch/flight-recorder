@@ -69,6 +69,33 @@ just doctor
 FIXTURES=1 just dev                       # or: FIXTURES=1 just runner  +  just up
 ```
 
+Without `FIXTURES=1` the `*.test` hosts do not resolve.
+
+#### Linux
+
+- **Network and file owner.** On Linux the runner has to listen on the docker bridge, and the console has to run as your user.
+  The `just` recipes take care of both. Without `just`, load the same settings in each terminal first:
+
+  ```bash
+  eval "$(sh scripts/host-env.sh)"        # RUNNER_BIND, UI_UID, UI_GID; values you set yourself are kept
+  COMPOSE_OVERLAYS=tests/acceptance/compose.fixtures.yml bun run runner
+  docker compose -f docker-compose.ui.yml up --build    # in the second terminal
+  ```
+
+- **Secrets.** Runs read `secrets/` as uid 1000. If `id -u` prints anything else, let that user read each key you add:
+
+  ```bash
+  setfacl -m u:1000:r secrets/ANTHROPIC_API_KEY         # without ACLs: chmod 644, which every local user can read
+  ```
+
+- **Firewall.** If the console says the runner is not answering, the host may be dropping traffic from containers. With `ufw`:
+
+  ```bash
+  sudo ufw allow from 172.16.0.0/12 to any port 7071 proto tcp
+  ```
+
+#### Your first run
+
 Open <http://127.0.0.1:7070> and create a run: goal, start URL (`http://app.test/` for the fixture app),
 model, optional plan review, assets. If plan review is on, the run sits in `awaiting_approval` until you
 approve or edit the plan in the console; without it the agent starts immediately.
@@ -76,11 +103,6 @@ approve or edit the plan in the console; without it the agent starts immediately
 The first run builds the browser, proxy and orchestrator images (a few minutes); later runs reuse them.
 While a run is live the console streams progress (phase, steps, tokens, screenshots); when it finishes you get
 the verdict plus the condensed video with chapters, the event timeline, the network panel and the report.
-
-Two things that bite on Linux: the console container reaches the runner through
-`host.docker.internal`, so bind the daemon to the bridge gateway (`RUNNER_BIND=172.17.0.1:7071`), and without
-`FIXTURES=1` the `*.test` hosts do not resolve. If your host user is not uid 1000, also start the console
-with `UI_UID=$(id -u) UI_GID=$(id -g)` so it can share `data/` and `secrets/` with the runner.
 
 The runner keeps its private state (validated request copies, logs) in `./.runner`; `RUNNER_STATE_DIR` moves
 it. Every environment variable is listed in SPEC §10.
@@ -114,6 +136,8 @@ Results land in `artifacts/<run_id>/`:
 | `events.jsonl` | event timeline |
 | `agent/transcript.jsonl` | model transcript |
 | `logs/proxy-access.log` | egress log |
+
+`scripts/run-test.sh` ends with the status and its reason, for example `ERROR: Harness error: secrets/ANTHROPIC_API_KEY is missing: …`.
 
 Exit codes: `0` passed, `1` failed, `2` error (setup, harness or post-processing; no verdict on the site), `3` unverified, `4` cancelled.
 

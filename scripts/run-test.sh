@@ -14,6 +14,10 @@ case "$PROVIDER" in
   stub) default_hosts=stub.invalid ;;
   *) echo "run-test.sh: unknown provider '$PROVIDER' (expected anthropic|openai|stub)" >&2; exit 2 ;;
 esac
+if [ ! -f "tests/$TEST_FILE_ARG" ]; then
+  echo "run-test.sh: no such file: tests/$TEST_FILE_ARG (the test file is given relative to tests/)" >&2
+  exit 2
+fi
 AGENT_EGRESS_HOSTS="${AGENT_EGRESS_HOSTS:-$default_hosts}"
 
 RUN_ID="$(date +%Y%m%d-%H%M%S)-$(od -An -N2 -tx1 /dev/urandom | tr -d ' ')"
@@ -69,6 +73,10 @@ if [ "$rc" -eq 0 ]; then
   fi
 fi
 
+# The orchestrator's last line is the status with its reason, or the error that stopped it early.
+verdict=
+if [ -n "${ORCH_CID:-}" ]; then verdict="$(docker logs --tail 1 "$ORCH_CID" 2>&1 || true)"; fi
+
 # A failed run is only diagnosable if the containers' stderr survives: `cleanup`
 # below removes them (and their logs) with the project.
 if [ "$rc" -ne 0 ]; then
@@ -82,5 +90,6 @@ if [ "$rc" -ne 0 ]; then
 fi
 
 cleanup
-echo "artifacts: artifacts/$RUN_ID"
+if [ -n "$verdict" ]; then echo "$verdict"; fi
+if [ -d "artifacts/$RUN_ID" ]; then echo "artifacts: artifacts/$RUN_ID"; fi
 exit "$rc"

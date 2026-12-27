@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import * as z from 'zod';
+import { errorText } from './http-util.ts';
 import { isReservedSecret } from './reserved-secrets.ts';
 
 // The same rules gen-squid-conf enforces (§2.4): an invalid spec fails fast here too.
@@ -83,7 +84,13 @@ export function parseTestSpec(json: unknown): TestSpec {
 }
 
 export function loadTestSpec(file: string): TestSpec {
-  return parseTestSpec(JSON.parse(fs.readFileSync(file, 'utf8')));
+  let json: unknown;
+  try {
+    json = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parseTestSpec(json);
+  } catch (err) {
+    throw new Error(`Invalid TestSpec ${file}: ${errorText(err, json)}`);
+  }
 }
 
 /** Exact origin match (scheme://host[:port]); only http/https URLs can match. */

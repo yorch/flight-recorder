@@ -10,7 +10,7 @@ import type { Evaluation, Plan } from './agent/plan.ts';
 import { parsePlan } from './agent/plan.ts';
 import { assertionLogText, evaluatorShots, runEvaluator, runPlanner, stepLogText } from './agent/planner.ts';
 import { computePlanVerdict, computeVerdict, exitCode } from './agent/verdict.ts';
-import { isAllowedOrigin, loadConfig, loadTestSpec } from './config.ts';
+import { isAllowedOrigin, loadConfig, loadTestSpec, type TestSpec } from './config.ts';
 import { Cursor } from './cursor.ts';
 import { markBackground, summarizeAccessLog } from './egress.ts';
 import type { RunStatus, Status } from './events.ts';
@@ -101,8 +101,15 @@ async function collectEgress(runDir: string, waitForModelLine: boolean, cancelle
 }
 
 async function main(): Promise<number> {
-  const cfg = loadConfig();
-  const spec = loadTestSpec(cfg.testFile);
+  let cfg: ReturnType<typeof loadConfig>;
+  let spec: TestSpec;
+  try {
+    cfg = loadConfig();
+    spec = loadTestSpec(cfg.testFile);
+  } catch (err) {
+    console.error(`ERROR: ${message(err)}`); // no run directory yet, so no run.json either
+    return exitCode('ERROR');
+  }
   const runDir = path.join(cfg.artifactRoot, cfg.runId);
   fs.mkdirSync(runDir, { recursive: false }); // fails if it exists
   fs.mkdirSync(path.join(runDir, 'logs'));
@@ -403,6 +410,7 @@ async function main(): Promise<number> {
   }
   writeStatus('done');
   writeAtomic(inRun('run.json'), json(redactDeep(run)));
+  console.log(redact(`${status}: ${summary}`).replace(/\s+/g, ' ')); // run-test.sh shows this last line
   return code;
 }
 
@@ -410,5 +418,6 @@ main()
   .then((code) => process.exit(code))
   .catch((err) => {
     console.error(redact(err instanceof Error ? (err.stack ?? err.message) : String(err)));
+    console.error(`ERROR: ${redact(message(err)).replace(/\s+/g, ' ')}`);
     process.exit(2);
   });

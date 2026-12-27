@@ -34,7 +34,6 @@ h1 {
 /* Headings take focus after navigation, for screen readers; they are not controls. */
 h1:focus {
   outline: none;
-  box-shadow: none;
 }
 a {
   color: var(--signal);
@@ -44,10 +43,16 @@ a:hover {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+/* An outline, not a shadow: components use box-shadow for their tone line, which would replace the ring. */
 :focus-visible {
-  outline: none;
-  box-shadow: var(--focus);
+  outline: 2px solid var(--signal);
+  outline-offset: 2px;
   border-radius: var(--r1);
+}
+/* Inside containers that clip or scroll, the ring is drawn inwards. */
+:is(.kpi, .chapter, .tab, .roster-item):focus-visible,
+:is(.table-wrap, .rail-nav) :focus-visible {
+  outline-offset: -2px;
 }
 code,
 kbd,
