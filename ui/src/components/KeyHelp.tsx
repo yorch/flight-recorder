@@ -1,24 +1,11 @@
-import { useEffect, useRef } from 'react';
-import { SHORTCUTS } from '../lib/keys.ts';
+import { useState } from 'react';
+import { SHORTCUTS, setShortcutsEnabled, shortcutsEnabled } from '../lib/keys.ts';
+import { Modal } from './Modal.tsx';
 
 export function KeyHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const ref = useRef<HTMLDialogElement | null>(null);
-  useEffect(() => {
-    const d = ref.current;
-    if (!d) return;
-    if (open && !d.open) d.showModal();
-    else if (!open && d.open) d.close();
-  }, [open]);
+  const [enabled, setEnabled] = useState(shortcutsEnabled);
   return (
-    <dialog
-      ref={ref}
-      className="keyhelp"
-      aria-label="Keyboard shortcuts"
-      onCancel={(e) => {
-        e.preventDefault();
-        onClose();
-      }}
-    >
+    <Modal open={open} onClose={onClose} label="Keyboard shortcuts" className="keyhelp">
       <header className="panel-head">
         <h2>Keyboard shortcuts</h2>
         <div className="panel-actions">
@@ -27,7 +14,7 @@ export function KeyHelp({ open, onClose }: { open: boolean; onClose: () => void 
           </button>
         </div>
       </header>
-      <table className="keys">
+      <table className={enabled ? undefined : 'off'}>
         <tbody>
           {SHORTCUTS.map((s) => (
             <tr key={s.keys}>
@@ -39,6 +26,17 @@ export function KeyHelp({ open, onClose }: { open: boolean; onClose: () => void 
           ))}
         </tbody>
       </table>
-    </dialog>
+      <label className="check keyhelp-toggle">
+        <input
+          type="checkbox"
+          checked={enabled}
+          onChange={(e) => {
+            setShortcutsEnabled(e.target.checked);
+            setEnabled(e.target.checked);
+          }}
+        />
+        Enable single-key shortcuts
+      </label>
+    </Modal>
   );
 }

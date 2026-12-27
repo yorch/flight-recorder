@@ -99,10 +99,42 @@ jobs:
       - name: Build site + link check
         run: bun run site:build
 
+  # Every compose file must resolve and every image must build (amd64 only; the
+  # nightly acceptance suite covers arm64 and actually runs them).
+  images:
+    name: Compose & image build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # Interpolated by every compose command; nothing is started.
+      RUN_ID: ci
+      TEST_FILE: /tests/specs/login.json
+      AGENT_MODEL: stub//tests/stub/login.json
+      AGENT_EGRESS_HOSTS: stub.invalid
+      CONTROL_DIR_HOST: /tmp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate compose files and overlays
+        run: |
+          for overlay in tests/acceptance/compose.*.yml; do
+            docker compose -f docker-compose.yml -f "$overlay" config -q
+          done
+          docker compose -f docker-compose.ui.yml config -q
+      - name: Build run-pair and fixture images
+        run: >-
+          docker compose -f docker-compose.yml
+          -f tests/acceptance/compose.fixtures.yml build
+      - name: Build console image
+        run: docker compose -f docker-compose.ui.yml build
+      - name: Build e2e driver image
+        run: docker build -f docker/e2e/Dockerfile -t flight-recorder-e2e .
+
   # Single required check for branch protection: red if any gate above failed.
   ci:
     name: CI
-    needs: [static, unit, docker-lint, site]
+    needs: [static, unit, docker-lint, site, images]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

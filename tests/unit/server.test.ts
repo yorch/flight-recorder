@@ -5,10 +5,12 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { RUN_ID_RE } from '../../src/runner/request.ts';
-import { createApiHandler, listArtifacts, type RunnerClient } from '../../src/server/api.ts';
+import { createApiHandler } from '../../src/server/api.ts';
+import { listArtifacts } from '../../src/server/files.ts';
 import { buildSpec, FormError, newRunId, resolveModel, sanitizeFilename, stubScriptText } from '../../src/server/form.ts';
 import { ARTIFACT_CSP, hostAllowed, mutationGuard, originAllowed, resolveUnder } from '../../src/server/guards.ts';
 import { parseMultipart } from '../../src/server/multipart.ts';
+import type { RunnerClient } from '../../src/server/runner-client.ts';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'server-test-'));
 
@@ -114,6 +116,7 @@ describe('resolveModel / stubScriptText', () => {
   it('writes a default stub script, honours a supplied one, ignores real providers', () => {
     assert.match(stubScriptText({ model: 'stub', instructions: 'x', start_url: 'http://a' }) ?? '', /"kind": ?"done"/);
     assert.equal(stubScriptText({ model: 'stub', instructions: 'x', start_url: 'http://a', stub_script: '{"a":1}' }), '{"a":1}\n');
+    assert.match(stubScriptText({ model: ' stub', instructions: 'x', start_url: 'http://a' }) ?? '', /"done"/); // resolveModel trims too
     assert.equal(stubScriptText({ model: 'anthropic/x', instructions: 'x', start_url: 'http://a' }), null);
     assert.throws(() => stubScriptText({ model: 'stub', instructions: 'x', start_url: 'http://a', stub_script: 'not json' }), FormError);
   });
@@ -213,6 +216,7 @@ describe('api handler over a real http server', () => {
       return { state: 'cancelled' };
     },
     status: async () => ({ state: 'running' }),
+    list: async () => [],
   };
   let port = 0;
   const handler = createApiHandler({
@@ -316,6 +320,9 @@ describe('api handler over a real http server', () => {
   it('approve/reject write control/approval.json; cancel and rerun go to the runner', async () => {
     const id = fs.readdirSync(path.join(dataDir, 'requests'))[0];
     const plan = { title: 'p', steps: [{ id: 'p1', intent: 'i', expected: 'e' }], criteria: [{ id: 'c1', description: 'd' }] };
+    assert.equal((await api('POST', `/api/runs/${id}/approve`, { body: { plan } })).code, 409); // nothing to approve yet
+    fs.mkdirSync(path.join(artifactsDir, id), { recursive: true });
+    fs.writeFileSync(path.join(artifactsDir, id, 'status.json'), '{"phase":"awaiting_approval"}');
     const ra = await api('POST', `/api/runs/${id}/approve`, { body: { plan } });
     assert.equal(ra.code, 200);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dataDir, 'requests', id, 'control', 'approval.json'), 'utf8')), {

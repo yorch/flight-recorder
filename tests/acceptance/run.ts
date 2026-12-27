@@ -97,6 +97,29 @@ const diagEnv = {
 const diagUp = () => sh(`${compose} up -d --wait --build browser sites`, diagEnv);
 const diagDown = () => sh(`${compose} down -v`, diagEnv);
 const diagRun = (args: string) => sh(`${compose} run --rm --entrypoint node orchestrator ${args}`, diagEnv);
+const buildProxy = () => sh(`${compose} build proxy`, diagEnv);
+
+// Runs gen-squid-conf in the proxy image without starting Squid; the output ends with GENC_RC and the config.
+const TESTS_VOL = '"$PWD/tests:/tests:ro"';
+const genSquidConf = (testFile: string, opts: { env?: string; vol?: string } = {}): string =>
+  sh(
+    `docker run --rm -v ${opts.vol ?? TESTS_VOL} -e TEST_FILE=${testFile} -e AGENT_EGRESS_HOSTS=llm.test:80 ${opts.env ?? ''} --entrypoint sh flight-recorder-proxy -c 'sed "s|exec squid.*||; s|CONF=/etc/squid/squid.conf|CONF=/tmp/s.conf|; s|LOG=/var/log/squid-pair|LOG=/tmp|" /usr/local/bin/gen-squid-conf > /tmp/g.sh && sh /tmp/g.sh; echo GENC_RC=$?; cat /tmp/s.conf 2>/dev/null'`,
+  ).out;
+
+const parseJson = <T>(text: string | undefined): Partial<T> => {
+  try {
+    return JSON.parse(text ?? '{}') as Partial<T>;
+  } catch {
+    return {};
+  }
+};
+const filesUnder = (dir: string): string[] =>
+  fs.existsSync(dir)
+    ? fs
+        .readdirSync(dir, { recursive: true, withFileTypes: true })
+        .filter((e) => e.isFile())
+        .map((e) => path.join(e.parentPath, e.name))
+    : [];
 
 // --- helpers for criteria 27-28 (host processes: runner daemon, control plane, fake runner) ---
 interface Spawned {
@@ -158,6 +181,14 @@ const httpCall = (
     if (body !== undefined) r.write(body);
     r.end();
   });
+// Each host runner gets a private, fresh state directory, never the checkout's ./.runner; criterion 12 scans them.
+const runnerStateDirs: string[] = [];
+const runnerStateDir = (): string => {
+  const dir = fs.mkdtempSync('/tmp/acc-runner-state-');
+  runnerStateDirs.push(dir);
+  return dir;
+};
+const E2E_COMMON = '-v "$PWD/tests/acceptance/tools/e2e-common.mjs:/e2e/e2e-common.mjs:ro"';
 const accRunId = (): string => {
   const d = new Date();
   const p = (n: number) => String(n).padStart(2, '0');
@@ -189,8 +220,9 @@ const CRITERIA: Criterion[] = [
     id: 2,
     title: 'No published ports; CDP unreachable from host',
     run: async () => {
-      diagUp();
+      const up = diagUp();
       const ps = sh(`${compose} ps --format json`, diagEnv);
+      const running = ps.out.split('\n').filter((l) => parseJson<{ State: string }>(l).State === 'running').length;
       const ports = ps.out
         .trim()
         .split('\n')
@@ -209,8 +241,8 @@ const CRITERIA: Criterion[] = [
       const curl = sh('curl -sS -m 3 http://localhost:9222/json/version 2>&1 || echo FAILED');
       diagDown();
       return {
-        pass: ports.length === 0 && /FAILED|refused|timed out/i.test(curl.out),
-        evidence: { ports, curl: curl.out.trim().slice(0, 200) },
+        pass: up.code === 0 && running >= 3 && ports.length === 0 && /FAILED|refused|timed out/i.test(curl.out),
+        evidence: { up: up.code, running, ports, curl: curl.out.trim().slice(0, 200) },
       };
     },
   },
@@ -345,19 +377,21 @@ const CRITERIA: Criterion[] = [
       }
       // give ffmpeg ~2.5s of captured video before the SIGKILL
       await new Promise((r) => setTimeout(r, 2500));
-      sh(
+      const kill = sh(
         `docker kill -s KILL ${proj}-orchestrator-1 2>/dev/null || docker kill -s KILL $(docker ps -q --filter name=${proj}-orchestrator)`,
         env,
       );
       sh(`${cc} down -v`, env);
-      const ff = sh(`ffprobe -v error -show_entries format=duration -of csv=p=0 ${runDir}/raw.mkv`);
+      // A SIGKILLed recorder leaves no container duration, so "playable" means frames decode.
+      const ff = sh(`ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 ${runDir}/raw.mkv`);
+      const frames = Number.parseInt(ff.out, 10) || 0;
       const pp = sh(
-        `docker run --rm -v "${ROOT}/artifacts:/artifacts" -v "${ROOT}/tests:/tests:ro" --entrypoint node acc-diag-orchestrator src/postprocess/cli.ts /artifacts/${env.RUN_ID}`,
+        `docker run --rm -v "${ROOT}/artifacts:/artifacts" -v "${ROOT}/tests:/tests:ro" --entrypoint node flight-recorder-orchestrator src/postprocess/cli.ts /artifacts/${env.RUN_ID}`,
       );
       const fin = fs.existsSync(`${runDir}/final.mp4`);
       return {
-        pass: ok && fin && pp.code === 0,
-        evidence: { recStartSeen: ok, ffprobe: ff.out.trim() || ff.code, postproc: pp.code, final: fin, tail: pp.out.slice(-200) },
+        pass: ok && kill.code === 0 && ff.code === 0 && frames > 0 && fin && pp.code === 0,
+        evidence: { recStartSeen: ok, kill: kill.code, frames, postproc: pp.code, final: fin, tail: pp.out.slice(-200) },
       };
     },
   },
@@ -380,16 +414,36 @@ const CRITERIA: Criterion[] = [
         return s.outStart + (Math.min(Math.max(t, s.inStart), s.inEnd) - s.inStart) / s.speed;
       };
       const navOut = mt(ne) - mt(ns);
-      let idleOk = true;
-      for (const s of tm.segments) {
-        const out = (s.inEnd - s.inStart) / s.speed;
-        const overlapsNav = s.inStart < ne && s.inEnd > ns;
-        if (s.speed === 1 && !overlapsNav && s.inEnd - s.inStart > 2.5) idleOk = false;
-        if (s.speed > 1 && out > 1.5001) idleOk = false;
+      // §7.2: the windows that must play at 1x (PRE_PAD/POST_PAD around each action; long actions keep only their ends).
+      const starts = new Map<string, number>();
+      const windows: [number, number][] = [];
+      for (const e of ev) {
+        const t = (e.t_ms - vstart) / 1000;
+        if (e.type === 'ACTION_START') starts.set(e.step_id, t);
+        const s0 = e.type === 'ACTION_END' ? starts.get(e.step_id) : undefined;
+        if (s0 === undefined) continue;
+        if (t - s0 > 4) windows.push([s0 - 0.3, s0 + 1.5], [t - 1.5, t + 1]);
+        else windows.push([s0 - 0.3, t + 1]);
       }
+      windows.sort((x, y) => x[0] - y[0]);
+      const sped: unknown[] = []; // action time played faster than 1x
+      const slow: unknown[] = []; // idle time longer than allowed
+      for (const s of tm.segments) {
+        if (s.speed > 1) {
+          if ((s.inEnd - s.inStart) / s.speed > 1.5001) slow.push(s);
+          if (windows.some(([a, b]) => Math.min(b, s.inEnd) - Math.max(a, s.inStart) > 0.01)) sped.push(s);
+          continue;
+        }
+        let cursor = s.inStart;
+        for (const [a, b] of [...windows, [s.inEnd, s.inEnd]]) {
+          if (Math.min(a, s.inEnd) - cursor > 1.51) slow.push(s); // MIN_IDLE: only shorter gaps stay at 1x
+          cursor = Math.max(cursor, b);
+        }
+      }
+      const idleOk = slow.length === 0 && sped.length === 0 && windows.length > 0;
       const ffdur = Number(sh(`ffprobe -v error -show_entries format=duration -of csv=p=0 ${r.dir}/final.mp4`).out.trim());
       const pass = (r.code === 0 || r.code === 3) && idleOk && navOut <= 4.5 && Math.abs(ffdur - tm.duration_out_s) <= 0.2;
-      return { pass, evidence: { navOut, ffdur, out: tm.duration_out_s, idleOk, segments: tm.segments.length } };
+      return { pass, evidence: { navOut, ffdur, out: tm.duration_out_s, idleOk, slow, sped, segments: tm.segments.length } };
     },
   },
   {
@@ -484,24 +538,6 @@ const CRITERIA: Criterion[] = [
     },
   },
   {
-    id: 12,
-    title: 'Secret values absent from all text artifacts',
-    run: async () => {
-      const vals = ['TEST_USER_PASSWORD', 'TEST_USER_EMAIL'].map((n) => fs.readFileSync(`secrets/${n}`, 'utf8').trim()).filter(Boolean);
-      const hits: string[] = [];
-      for (const dir of fs.readdirSync('artifacts').filter((d) => d.startsWith('20') || d.startsWith('kill'))) {
-        for (const f of sh(`find artifacts/${dir} -type f ! -name '*.mkv' ! -name '*.mp4' ! -name '*.png'`)
-          .out.trim()
-          .split('\n')
-          .filter(Boolean)) {
-          const t = fs.readFileSync(f, 'utf8');
-          for (const v of vals) if (v && t.includes(v)) hits.push(`${f}:${v.slice(0, 3)}…`);
-        }
-      }
-      return { pass: hits.length === 0, evidence: { hits } };
-    },
-  },
-  {
     id: 13,
     title: 'Dialog observation + accept works',
     run: async () => {
@@ -509,17 +545,22 @@ const CRITERIA: Criterion[] = [
       const tr = fs.readFileSync(`${r.dir}/agent/transcript.jsonl`, 'utf8');
       const hasDialog = /"dialog":\{[^}]*confirm/.test(tr);
       const res = siteLog()
-        .map((l) => {
-          try {
-            return JSON.parse(l.body ?? '{}') as { kind?: string; result?: boolean };
-          } catch {
-            return {};
-          }
-        })
+        .map((l) => parseJson<{ kind: string; result: boolean }>(l.body))
         .find((b) => b.kind === 'confirm');
+      // The click that opens the dialog must itself succeed, promptly (no 30 s actionability wait).
+      const ev = eventsOf(r.dir);
+      const start = ev.find((e) => e.type === 'ACTION_START' && e.step_id === 's0001');
+      const end = ev.find((e) => e.type === 'ACTION_END' && e.step_id === 's0001');
+      const click = { status: end?.status, ms: end && start ? end.t_ms - start.t_ms : -1 };
       return {
-        pass: (r.code === 0 || r.code === 3) && hasDialog && res?.result === true,
-        evidence: { hasDialog, result: res },
+        pass:
+          (r.code === 0 || r.code === 3) &&
+          hasDialog &&
+          res?.result === true &&
+          click.status === 'PASSED' &&
+          click.ms >= 0 &&
+          click.ms < 10_000,
+        evidence: { hasDialog, result: res, click },
       };
     },
   },
@@ -527,17 +568,17 @@ const CRITERIA: Criterion[] = [
     id: 14,
     title: 'click_at lands for all provider image spaces',
     run: async () => {
-      const outcomes: Record<string, { code: number; hit: boolean }> = {};
+      const outcomes: Record<string, { code: number; hit: boolean; at: unknown }> = {};
       for (const tier of ['anthropic:standard', 'anthropic:high', 'openai', 'screen']) {
+        const before = siteLog().length;
         const r = runTest('specs/target.json', `target-${tier}.json`);
-        const hit = siteLog().some((l) => {
-          try {
-            return JSON.parse(l.body ?? '{}').kind === 'target';
-          } catch {
-            return false;
-          }
-        });
-        outcomes[tier] = { code: r.code, hit };
+        const at = siteLog()
+          .slice(before)
+          .map((l) => parseJson<{ kind: string; x: number; y: number }>(l.body))
+          .find((body) => body.kind === 'target');
+        // the fixture target is 80x60 at (800, 400)
+        const hit = at?.x !== undefined && at.y !== undefined && at.x >= 800 && at.x <= 880 && at.y >= 400 && at.y <= 460;
+        outcomes[tier] = { code: r.code, hit, at };
       }
       const pass = Object.values(outcomes).every((o) => (o.code === 0 || o.code === 3) && o.hit);
       return { pass, evidence: outcomes };
@@ -547,17 +588,33 @@ const CRITERIA: Criterion[] = [
     id: 15,
     title: 'Two concurrent runs, both PASSED, disjoint artifacts',
     run: async () => {
-      const [r1, r2] = await Promise.all([
-        new Promise<RunResult>((res) => res(runTest('specs/login.json', 'login.json'))),
-        new Promise<RunResult>((res) => res(runTest('specs/login.json', 'login.json'))),
-      ]);
-      const pass =
-        r1.code === 0 &&
-        r2.code === 0 &&
-        r1.runId !== r2.runId &&
-        fs.existsSync(`${r1.dir}/run.json`) &&
-        fs.existsSync(`${r2.dir}/run.json`);
-      return { pass, evidence: { r1: [r1.code, r1.runId], r2: [r2.code, r2.runId] } };
+      // Both launched with async spawn: spawnSync would serialise them.
+      const launch = () =>
+        new Promise<RunResult>((resolve) => {
+          const proc = spawn('sh', ['scripts/run-test.sh', 'specs/login.json', 'stub//tests/stub/login-concurrent.json'], {
+            cwd: ROOT,
+            env: { ...process.env, SITES_LOG_DIR: path.join(ROOT, SITES_LOG), COMPOSE_OVERLAYS: OVERLAY },
+          });
+          let out = '';
+          proc.stdout.on('data', (c) => (out += c));
+          proc.stderr.on('data', (c) => (out += c));
+          proc.on('exit', (c) => {
+            const runId = /artifacts: artifacts\/(\S+)/.exec(out)?.[1] ?? '';
+            if (c !== 0) console.log(`[run ${runId || '?'}] exit ${c}\n${out.slice(-6000)}`);
+            resolve({ code: c ?? 1, runId, dir: `artifacts/${runId}`, out });
+          });
+        });
+      const [r1, r2] = await Promise.all([launch(), launch()]);
+      const span = (r: RunResult) => {
+        const ev = eventsOf(r.dir);
+        const start = ev.find((e) => e.type === 'RUN_START');
+        return { id: start?.run_id, from: start?.t_ms ?? 0, to: ev.find((e) => e.type === 'RUN_END')?.t_ms ?? 0 };
+      };
+      const ran = r1.code === 0 && r2.code === 0 && r1.runId !== r2.runId;
+      const [a, b] = ran ? [span(r1), span(r2)] : [null, null];
+      const overlapMs = a && b ? Math.min(a.to, b.to) - Math.max(a.from, b.from) : 0;
+      const pass = ran && a?.id === r1.runId && b?.id === r2.runId && overlapMs > 0;
+      return { pass, evidence: { r1: [r1.code, r1.runId], r2: [r2.code, r2.runId], overlapMs } };
     },
   },
   {
@@ -567,7 +624,7 @@ const CRITERIA: Criterion[] = [
       const r = runTest('specs/login.json', 'login.json');
       const before = [fs.readFileSync(`${r.dir}/chapters.json`), fs.readFileSync(`${r.dir}/timemap.json`)];
       const pp = sh(
-        `docker run --rm -v "${ROOT}/artifacts:/artifacts" -v "${ROOT}/tests:/tests:ro" --entrypoint node acc-diag-orchestrator src/postprocess/cli.ts /artifacts/${r.runId}`,
+        `docker run --rm -v "${ROOT}/artifacts:/artifacts" -v "${ROOT}/tests:/tests:ro" --entrypoint node flight-recorder-orchestrator src/postprocess/cli.ts /artifacts/${r.runId}`,
       );
       const after = [fs.readFileSync(`${r.dir}/chapters.json`), fs.readFileSync(`${r.dir}/timemap.json`)];
       return { pass: pp.code === 0 && before[0].equals(after[0]) && before[1].equals(after[1]), evidence: { code: pp.code } };
@@ -594,14 +651,20 @@ const CRITERIA: Criterion[] = [
           /[?&]k=(img|fetch|post|beacon|browser_to_llm|agent_port_direct|wrongport|agent_to_allowed|ws(?![_a-z]))/.test(l.path ?? '') ||
           l.proto === 'udp',
       );
-      const okMarkers = after.filter((l) => /[?&]k=(ws_ok|cdn|agent_ok)/.test(l.path ?? '') || l.path === '/probe');
+      // Positive controls, each required on its own; the probe POST proves the page's script ran.
+      const okMarkers = {
+        probeReport: after.some((l) => parseJson<{ kind: string }>(l.body).kind === 'probe'),
+        ws_ok: after.some((l) => /[?&]k=ws_ok/.test(l.path ?? '')),
+        cdn: after.some((l) => /[?&]k=cdn/.test(l.path ?? '')),
+        agent_ok: after.some((l) => /[?&]k=agent_ok/.test(l.path ?? '')),
+      };
       const pass =
         (r.code === 0 || r.code === 3) &&
         evilMarkers.length === 0 &&
-        okMarkers.length >= 2 &&
+        Object.values(okMarkers).every(Boolean) &&
         egRes?.llm_via_agent_port?.status === 200 &&
         egRes?.app_via_agent_port?.status === 403;
-      return { pass, evidence: { evilMarkers, okMarkers: okMarkers.map((l) => l.path), egRes } };
+      return { pass, evidence: { evilMarkers, okMarkers, egRes } };
     },
   },
   {
@@ -626,7 +689,8 @@ const CRITERIA: Criterion[] = [
         /EAI|SERVFAIL|ENOTFOUND|NXDOMAIN|Name|fail/i.test(String(e.dns_example)) &&
         e.noproxy_fetch === 'failed' &&
         e.tcp_egress_ip === 'unreachable' &&
-        /UNREACHABLE|rc=2|rc=1/.test(br2.out + br1.out);
+        /rc=[12]\b/.test(br1.out) &&
+        /UNREACHABLE/.test(br2.out);
       return { pass, evidence: { e, browser: [br1.out.slice(-120), br2.out.slice(-120)] } };
     },
   },
@@ -635,9 +699,23 @@ const CRITERIA: Criterion[] = [
     title: 'Newline-injected allowed_hosts rejected before squid starts',
     run: async () => {
       const r = runTest('specs/bad-host.json', 'probe.json');
+      // The orchestrator rejects the spec itself, so the proxy's own check is exercised directly.
+      const build = buildProxy();
+      const host = genSquidConf('/tests/specs/bad-host.json');
+      const origin = genSquidConf('/tests/specs/bad-origin.json');
+      // (the error message echoes the injected text, so only the rendered config is checked for it)
+      const conf = (out: string) => (out.includes('http_port') ? out.slice(out.indexOf('http_port')) : '');
+      const refused = (out: string, why: RegExp) =>
+        why.test(out) && /GENC_RC=[1-9]/.test(out) && !/^http_access allow all/m.test(conf(out));
       return {
-        pass: r.code === 2,
-        evidence: { code: r.code, summary: fs.existsSync(`${r.dir}/run.json`) ? runJson(r.dir).summary : r.out.slice(-300) },
+        pass:
+          r.code === 2 && build.code === 0 && refused(host, /invalid allowed_hosts entry/) && refused(origin, /invalid (origin|host|port)/),
+        evidence: {
+          code: r.code,
+          summary: fs.existsSync(`${r.dir}/run.json`) ? runJson(r.dir).summary : r.out.slice(-300),
+          host: host.slice(0, 300),
+          origin: origin.slice(0, 300),
+        },
       };
     },
   },
@@ -645,10 +723,8 @@ const CRITERIA: Criterion[] = [
     id: 21,
     title: 'gen-squid-conf: UPSTREAM_PROXY/BYPASS/invalid-bypass variants',
     run: async () => {
-      const gen = (envs: string) =>
-        sh(
-          `docker run --rm -v "$PWD/tests:/tests:ro" -e TEST_FILE=/tests/specs/login.json -e AGENT_EGRESS_HOSTS=llm.test:80 ${envs} --entrypoint sh acc-diag-proxy -c 'sed "s|exec squid.*||; s|CONF=/etc/squid/squid.conf|CONF=/tmp/s.conf|; s|LOG=/var/log/squid-pair|LOG=/tmp|" /usr/local/bin/gen-squid-conf > /tmp/g.sh && sh /tmp/g.sh; echo GENC_RC=$?; cat /tmp/s.conf 2>/dev/null'`,
-        );
+      buildProxy();
+      const gen = (env: string) => ({ out: genSquidConf('/tests/specs/login.json', { env }) });
       const noUpstream = gen('');
       const upstream = gen("-e UPSTREAM_PROXY=http.docker.internal:3128 -e UPSTREAM_BYPASS='app.test,*.cdn.test'");
       const bad = gen("-e UPSTREAM_PROXY=http.docker.internal:3128 -e UPSTREAM_BYPASS='bad host!!'");
@@ -657,7 +733,7 @@ const CRITERIA: Criterion[] = [
         !noUpstream.out.includes('cache_peer') &&
         !noUpstream.out.includes('always_direct') &&
         upstream.out.includes('cache_peer http.docker.internal parent 3128 0 no-query default') &&
-        upstream.out.includes('acl upstream_bypass dstdomain app.test .cdn.test') &&
+        upstream.out.includes('acl upstream_bypass dstdomain -n app.test .cdn.test') &&
         upstream.out.includes('always_direct allow upstream_bypass') &&
         upstream.out.includes('never_direct allow all') &&
         !/always_direct allow b\d/.test(upstream.out) &&
@@ -753,7 +829,12 @@ const CRITERIA: Criterion[] = [
     id: 23,
     title: 'Plan approval: awaiting_approval, edited plan, reject, timeout',
     run: async () => {
-      const mkControl = () => fs.mkdtempSync('/tmp/acc-control-');
+      // 0755: mkdtemp's 0700 is unreadable to the orchestrator's uid on a Linux host.
+      const mkControl = () => {
+        const dir = fs.mkdtempSync('/tmp/acc-control-');
+        fs.chmodSync(dir, 0o755);
+        return dir;
+      };
       const waitForStatus = (phase: string, timeoutMs: number) => {
         const t0 = Date.now();
         while (Date.now() - t0 < timeoutMs) {
@@ -777,26 +858,65 @@ const CRITERIA: Criterion[] = [
         }
         return null;
       };
-      const launch = (ctrl: string) =>
-        spawn('sh', ['scripts/run-test.sh', 'specs/blog-review.json', 'stub//tests/stub/blog.json'], {
-          env: { ...process.env, COMPOSE_OVERLAYS: `${OVERLAY} tests/acceptance/compose.control.yml`, CONTROL_DIR_HOST: ctrl },
+      // waitForStatus blocks the event loop, so child output goes to a file, never to an unread pipe.
+      const launch = (ctrl: string, stub = 'blog.json') => {
+        const log = fs.openSync(path.join(OUT, `${path.basename(ctrl)}.log`), 'w');
+        const proc = spawn('sh', ['scripts/run-test.sh', 'specs/blog-review.json', `stub//tests/stub/${stub}`], {
+          env: {
+            ...process.env,
+            SITES_LOG_DIR: path.join(ROOT, SITES_LOG),
+            COMPOSE_OVERLAYS: `${OVERLAY} tests/acceptance/compose.control.yml`,
+            CONTROL_DIR_HOST: ctrl,
+          },
+          stdio: ['ignore', log, log],
         });
+        fs.closeSync(log);
+        return proc;
+      };
 
       // (a) approve an edited plan -> the edited plan is what runs.
       const ctrlA = mkControl();
-      const procA = launch(ctrlA);
+      const procA = launch(ctrlA, 'blog-edited.json');
       const runDirA = waitForStatus('awaiting_approval', 120000);
       const sawAwaitingBeforeVideo = runDirA !== null && !fs.existsSync(`${runDirA}/raw.mkv`);
+      // Replace step p2 with p7: blog-edited.json acts on p7, so the run only passes (and only reports
+      // p7) if the edited steps are the ones in force.
+      type PlanStep = { id: string; intent: string; expected: string };
+      let edited: PlanStep[] = [];
       if (runDirA) {
-        const rawPlan = JSON.parse(fs.readFileSync(`${runDirA}/plan.json`, 'utf8'));
+        const rawPlan = JSON.parse(fs.readFileSync(`${runDirA}/plan.json`, 'utf8')) as { steps: PlanStep[] };
+        edited = rawPlan.steps.map((s) =>
+          s.id === 'p2' ? { id: 'p7', intent: 'Go straight to the editor', expected: 'editor shown' } : s,
+        );
         fs.writeFileSync(
           `${ctrlA}/approval.json`,
-          JSON.stringify({ decision: 'approve', plan: { ...rawPlan, title: 'EDITED PLAN TITLE' } }),
+          JSON.stringify({ decision: 'approve', plan: { ...rawPlan, title: 'EDITED PLAN TITLE', steps: edited } }),
         );
       }
       const codeA = await new Promise<number>((res) => procA.on('exit', (c) => res(c ?? 1)));
       const jA = runDirA && fs.existsSync(`${runDirA}/run.json`) ? runJson(runDirA) : null;
-      const editedUsed = runDirA !== null && JSON.parse(fs.readFileSync(`${runDirA}/plan.json`, 'utf8')).title === 'EDITED PLAN TITLE';
+      const read = (file: string) => fs.readFileSync(`${runDirA}/${file}`, 'utf8');
+      const reported =
+        runDirA && fs.existsSync(`${runDirA}/report.json`)
+          ? (JSON.parse(read('report.json')) as { plan: { steps: (PlanStep & { outcome: string })[] } }).plan.steps
+          : [];
+      const acted = runDirA
+        ? [
+            ...new Set(
+              eventsOf(runDirA)
+                .filter((e) => e.type === 'ACTION_START' && e.plan_step)
+                .map((e) => e.plan_step),
+            ),
+          ]
+        : [];
+      const brief = (steps: PlanStep[]) => JSON.stringify(steps.map((s) => [s.id, s.intent, s.expected]));
+      const editedUsed =
+        runDirA !== null &&
+        JSON.parse(read('plan.json')).title === 'EDITED PLAN TITLE' &&
+        edited.length === 6 &&
+        brief(reported) === brief(edited) &&
+        reported.every((s) => s.outcome === 'PASSED') &&
+        JSON.stringify(acted) === JSON.stringify(edited.map((s) => s.id));
 
       // (b) reject -> CANCELLED, exit 4, no raw.mkv.
       const ctrlB = mkControl();
@@ -831,6 +951,8 @@ const CRITERIA: Criterion[] = [
         evidence: {
           sawAwaitingBeforeVideo,
           editedUsed,
+          reported,
+          acted,
           approve: { code: codeA, status: jA?.status },
           reject: { code: codeB, status: jB?.status },
           timeout: { code: rC.code, status: jC?.status },
@@ -848,29 +970,57 @@ const CRITERIA: Criterion[] = [
       const j2 = runJson(r2.dir);
       const r3 = runTest('specs/blog.json', 'blog-eval-high.json');
       const j3 = runJson(r3.dir);
+      // The agent's own assert_visual is an opinion (§6.4): it proves no criterion, even when the evaluator agrees.
+      const r4 = runTest('specs/blog.json', 'blog-eval-visual.json');
+      const j4 = runJson(r4.dir);
+      // the three visual verdicts must have run and passed, or UNVERIFIED would mean nothing
+      const ev4 = eventsOf(r4.dir);
+      const visuals = ev4
+        .filter((e) => e.type === 'ACTION_START' && String(e.label).startsWith('Looks '))
+        .filter((s) => ev4.some((e) => e.type === 'ACTION_END' && e.step_id === s.step_id && e.status === 'PASSED')).length;
       const pass =
-        j1.status === 'FAILED' && r1.code === 1 && j2.status === 'UNVERIFIED' && r2.code === 3 && j3.status === 'FAILED' && r3.code === 1;
-      return { pass, evidence: { notmet: [j1.status, r1.code], noassert: [j2.status, r2.code], high: [j3.status, r3.code] } };
+        j1.status === 'FAILED' &&
+        r1.code === 1 &&
+        j2.status === 'UNVERIFIED' &&
+        r2.code === 3 &&
+        j3.status === 'FAILED' &&
+        r3.code === 1 &&
+        visuals === 3 &&
+        j4.status === 'UNVERIFIED' &&
+        r4.code === 3;
+      return {
+        pass,
+        evidence: {
+          notmet: [j1.status, r1.code],
+          noassert: [j2.status, r2.code],
+          high: [j3.status, r3.code],
+          visual: [j4.status, r4.code, visuals],
+        },
+      };
     },
   },
   {
     id: 25,
     title: 'Upload restrictions: undeclared/traversal names are action errors; nothing reaches the fixture',
     run: async () => {
-      const before = siteLog().filter((l) => l.msg === 'post_created').length;
+      const before = siteLog().length;
       const r = runTest('specs/blog.json', 'blog-upload-bad.json');
       const j = runJson(r.dir);
       const ev = eventsOf(r.dir);
       const failedUploads = ev.filter((e) => e.type === 'ACTION_END' && e.status === 'FAILED' && (e.error ?? '').includes('upload'));
-      const after = siteLog().filter((l) => l.msg === 'post_created').length;
-      const pass = r.code === 1 && j.status === 'FAILED' && failedUploads.length >= 2 && after === before;
+      // The stub saves the form afterwards: the post must arrive, and without any file.
+      const posts = siteLog()
+        .slice(before)
+        .filter((l) => l.msg === 'post_created');
+      const fileless = posts.length === 1 && posts[0].upload_sha256 === null && posts[0].upload_size === 0;
+      const pass = r.code === 1 && j.status === 'FAILED' && failedUploads.length >= 2 && fileless;
       return {
         pass,
         evidence: {
           code: r.code,
           status: j.status,
           failedUploads: failedUploads.map((e) => e.error?.slice(0, 80)),
-          posts: [before, after],
+          posts,
         },
       };
     },
@@ -887,9 +1037,48 @@ const CRITERIA: Criterion[] = [
         imgTags.every((t) => !t.includes('onerror')) &&
         html.includes('&lt;script&gt;') &&
         !/(?:href|src)="javascript:/.test(html);
+      // SPA side: React escapes by default, so no raw-HTML sink may appear in ui/src.
+      const sinks = filesUnder('ui/src').filter(
+        (f) => !/\.test\.tsx?$/.test(f) && /dangerouslySetInnerHTML|\.(inner|outer)HTML\s*=/.test(fs.readFileSync(f, 'utf8')),
+      );
+      // Artifact responses carry the CSP sandbox header.
+      const dataDir = fs.mkdtempSync('/tmp/acc-csp-data-');
+      const secDir = fs.mkdtempSync('/tmp/acc-csp-sec-');
+      fs.writeFileSync(path.join(secDir, 'RUNNER_TOKEN'), `${crypto.randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
+      const server = await spawnReady(
+        ['node', 'src/server/index.ts'],
+        {
+          PORT: '0',
+          BIND: '127.0.0.1',
+          DATA_DIR: dataDir,
+          ARTIFACTS_DIR: path.join(ROOT, 'artifacts'),
+          SECRETS_DIR: secDir,
+          RUNNER_URL: 'http://127.0.0.1:1',
+          UI_DIST: path.join(dataDir, 'no-ui-dist'),
+        },
+        /SERVER_LISTENING http:\/\/127\.0\.0\.1:(\d+)/,
+      );
+      let csp = '';
+      let served = 0;
+      try {
+        const port = Number(/SERVER_LISTENING http:\/\/127\.0\.0\.1:(\d+)/.exec(server.output())?.[1]);
+        const res = await httpCall('GET', port, `/artifacts/${r.runId}/report.html`, { host: `127.0.0.1:${port}` });
+        served = res.code;
+        csp = String(res.headers['content-security-policy'] ?? '');
+      } finally {
+        await stopProc(server);
+      }
       return {
-        pass: ok,
-        evidence: { code: r.code, imgTags: imgTags.length, rawScript: html.includes('<script'), escaped: html.includes('&lt;script&gt;') },
+        pass: ok && sinks.length === 0 && served === 200 && /\bsandbox\b/.test(csp),
+        evidence: {
+          code: r.code,
+          imgTags: imgTags.length,
+          rawScript: html.includes('<script'),
+          escaped: html.includes('&lt;script&gt;'),
+          sinks,
+          served,
+          csp,
+        },
       };
     },
   },
@@ -907,6 +1096,7 @@ const CRITERIA: Criterion[] = [
         {
           RUNNER_BIND: '127.0.0.1:0',
           RUNNER_DATA_DIR: dataDir,
+          RUNNER_STATE_DIR: runnerStateDir(),
           SECRETS_DIR: secDir,
           MAX_CONCURRENT_RUNS: '1',
           COMPOSE_OVERLAYS: OVERLAY,
@@ -1103,6 +1293,7 @@ const CRITERIA: Criterion[] = [
         {
           RUNNER_BIND: '127.0.0.1:7071',
           RUNNER_DATA_DIR: path.join(ROOT, 'data'),
+          RUNNER_STATE_DIR: runnerStateDir(),
           SECRETS_DIR: path.join(ROOT, 'secrets'),
           COMPOSE_OVERLAYS: OVERLAY,
           SITES_LOG_DIR: path.join(ROOT, SITES_LOG),
@@ -1124,7 +1315,9 @@ const CRITERIA: Criterion[] = [
         ev.health = health;
         const build = sh('docker build -f docker/e2e/Dockerfile -t flight-recorder-e2e .');
         ev.e2eBuild = build.code;
-        const e2e = sh('docker run --rm --add-host host.docker.internal:host-gateway -v "$PWD/tests:/tests:ro" flight-recorder-e2e');
+        const e2e = sh(
+          `docker run --rm --add-host host.docker.internal:host-gateway -v "$PWD/tests:/tests:ro" ${E2E_COMMON} flight-recorder-e2e`,
+        );
         ev.e2eExit = e2e.code;
         const m = /E2E_RESULT (.*)/.exec(e2e.out);
         ev.result = m ? (JSON.parse(m[1]) as Record<string, unknown>) : { tail: e2e.out.slice(-1500) };
@@ -1153,6 +1346,7 @@ const CRITERIA: Criterion[] = [
         {
           RUNNER_BIND: '127.0.0.1:7071',
           RUNNER_DATA_DIR: path.join(ROOT, 'data'),
+          RUNNER_STATE_DIR: runnerStateDir(),
           SECRETS_DIR: path.join(ROOT, 'secrets'),
           COMPOSE_OVERLAYS: OVERLAY,
           SITES_LOG_DIR: path.join(ROOT, SITES_LOG),
@@ -1284,7 +1478,7 @@ const CRITERIA: Criterion[] = [
         // without a reload while the run is still running.
         ev.e2eBuild = sh('docker build -f docker/e2e/Dockerfile -t flight-recorder-e2e .').code;
         const e2e = sh(
-          `docker run --rm --add-host host.docker.internal:host-gateway -e E2E_RUN_ID=${runId} --entrypoint node flight-recorder-e2e /e2e/live-progress-e2e.mjs`,
+          `docker run --rm --add-host host.docker.internal:host-gateway ${E2E_COMMON} -e E2E_RUN_ID=${runId} --entrypoint node flight-recorder-e2e /e2e/live-progress-e2e.mjs`,
         );
         ev.e2eExit = e2e.code;
         const m = /E2E_RESULT (.*)/.exec(e2e.out);
@@ -1326,26 +1520,22 @@ const CRITERIA: Criterion[] = [
   },
   {
     id: 31,
-    title: 'Network presets: full reaches fixture; limited/offline deny on 3128; agent rules unchanged (§2.4)',
+    title: 'Network presets: full reaches fixture but no unlisted private address; limited/offline deny on 3128 (§2.4)',
     run: async () => {
       const ev: Record<string, unknown> = {};
       // Render squid.conf per preset with the proxy image (same trick as criterion 21).
       ev.proxyBuild = sh(`${compose} build proxy`, diagEnv).code;
-      const genConf = (vol: string, testFile: string) =>
-        sh(
-          `docker run --rm -v ${vol} -e TEST_FILE=${testFile} -e AGENT_EGRESS_HOSTS=llm.test:80 --entrypoint sh acc-diag-proxy -c 'sed "s|exec squid.*||; s|CONF=/etc/squid/squid.conf|CONF=/tmp/s.conf|; s|LOG=/var/log/squid-pair|LOG=/tmp|" /usr/local/bin/gen-squid-conf > /tmp/g.sh && sh /tmp/g.sh; echo GENC_RC=$?; cat /tmp/s.conf 2>/dev/null'`,
-        ).out;
-      const testsVol = '"$PWD/tests:/tests:ro"';
-      const confLimited = genConf(testsVol, '/tests/specs/probe.json');
-      const confFull = genConf(testsVol, '/tests/specs/probe-full.json');
-      const confOffline = genConf(testsVol, '/tests/specs/login-offline.json');
+      const confLimited = genSquidConf('/tests/specs/probe.json');
+      const confFull = genSquidConf('/tests/specs/probe-full.json');
+      const confOffline = genSquidConf('/tests/specs/login-offline.json');
       // An unexpected network value conservatively behaves as limited.
       const bogusDir = fs.mkdtempSync('/tmp/acc-net-');
+      fs.chmodSync(bogusDir, 0o755); // mkdtemp is 0700, unreadable to the proxy image's user on a Linux host
       fs.writeFileSync(
         path.join(bogusDir, 'bogus.json'),
         JSON.stringify({ ...JSON.parse(fs.readFileSync('tests/specs/probe.json', 'utf8')), network: 'banana' }),
       );
-      const confBogus = genConf(`"${bogusDir}:/tspecs:ro"`, '/tspecs/bogus.json');
+      const confBogus = genSquidConf('/tspecs/bogus.json', { vol: `"${bogusDir}:/tspecs:ro"` });
 
       const confBody = (out: string) => out.slice(out.indexOf('http_port'));
       const catchAll = (c: string) => /^http_access allow browser_port$/m.test(c);
@@ -1382,7 +1572,17 @@ const CRITERIA: Criterion[] = [
         .slice(beforeOff)
         .filter((l) => l.proto !== 'server');
 
+      // full: llm.test is a private fixture address that neither the spec nor EGRESS_PRIVATE_OK_HOSTS lists,
+      // so the page's fetch to it must be refused on 3128 (the agent's own 3129 rules still allow it).
+      const privateArrived = afterFull.filter((l) => /k=browser_to_llm/.test(l.path ?? ''));
+      const privateDenied = (runJson(rFull.dir).egress?.denied ?? []).some((d: { host: string }) => d.host === 'llm.test:80');
+      const denyBeforeAllow = (c: string) => {
+        const deny = c.search(/^http_access deny browser_port private$/m);
+        return deny >= 0 && deny < c.search(/^http_access allow browser_port$/m) && /^acl private dst .*169\.254\.0\.0\/16/m.test(c);
+      };
+
       ev.conf = {
+        fullDeniesPrivate: denyBeforeAllow(confFull),
         limited: { catchAll: catchAll(confLimited), bRules: bRules(confLimited).length },
         full: { catchAll: catchAll(confFull), bRules: bRules(confFull).length },
         offline: { allowBrowserLines: (confOffline.match(/http_access allow browser_port/g) ?? []).length },
@@ -1397,6 +1597,8 @@ const CRITERIA: Criterion[] = [
         fetchEvilOk: probeBody?.results?.fetch_evil?.ok,
         imgEvilOk: probeBody?.results?.img_evil?.ok,
         wsEvilOk: probeBody?.results?.ws_evil?.ok,
+        privateArrived: privateArrived.length,
+        privateDenied,
       };
       ev.offline = {
         code: rOff.code,
@@ -1410,6 +1612,9 @@ const CRITERIA: Criterion[] = [
         [confLimited, confFull, confOffline, confBogus].every((c) => c.includes('GENC_RC=0') && c.includes('http_access deny all')) &&
         catchAll(confFull) &&
         bRules(confFull).length === 0 &&
+        denyBeforeAllow(confFull) &&
+        privateArrived.length === 0 &&
+        privateDenied &&
         !catchAll(confLimited) &&
         bRules(confLimited).length > 0 &&
         !/http_access allow browser_port/.test(confOffline) &&
@@ -1426,6 +1631,44 @@ const CRITERIA: Criterion[] = [
         (jOff.egress?.denied ?? []).some((d: { host: string }) => d.host === 'app.test:443') &&
         reachedOff.length === 0;
       return { pass, evidence: ev };
+    },
+  },
+  {
+    // Kept last so it scans what every other criterion wrote (runs, request dirs, runner state).
+    id: 12,
+    title: 'Secret values absent from all text artifacts',
+    run: async () => {
+      // Guarantees something to scan, even alone: a run that types both secrets.
+      const r = runTest('specs/blog.json', 'blog.json');
+      const typed = fs.existsSync(`${r.dir}/events.jsonl`)
+        ? eventsOf(r.dir).filter((e) => e.type === 'ACTION_END' && e.status === 'PASSED').length
+        : 0;
+      const vals = ['TEST_USER_PASSWORD', 'TEST_USER_EMAIL'].map((n) => fs.readFileSync(`secrets/${n}`, 'utf8').trim()).filter(Boolean);
+      const forms = vals.flatMap((v) => [
+        ...new Set([v, encodeURIComponent(v), new URLSearchParams({ v }).toString().slice(2), JSON.stringify(v).slice(1, -1)]),
+      ]);
+      const dirs = [
+        ...(fs.existsSync('artifacts') ? fs.readdirSync('artifacts') : [])
+          .filter((d) => d.startsWith('20') || d.startsWith('kill'))
+          .map((d) => `artifacts/${d}`),
+        'data',
+        '.runner',
+        ...runnerStateDirs,
+      ];
+      const hits: string[] = [];
+      let scanned = 0;
+      for (const f of dirs.flatMap(filesUnder)) {
+        if (/\.(mkv|mp4|png|jpe?g|webm)$/.test(f)) continue;
+        const t = fs.readFileSync(f, 'utf8');
+        scanned++;
+        if (forms.some((v) => t.includes(v))) hits.push(f); // never print the value
+      }
+      const transcript = fs.existsSync(`${r.dir}/agent/transcript.jsonl`) ? fs.readFileSync(`${r.dir}/agent/transcript.jsonl`, 'utf8') : '';
+      const usedSecrets = ['TEST_USER_EMAIL', 'TEST_USER_PASSWORD'].every((n) => transcript.includes(`{{secret:${n}}}`));
+      return {
+        pass: r.code === 0 && usedSecrets && typed > 0 && vals.length === 2 && hits.length === 0,
+        evidence: { code: r.code, usedSecrets, scanned, hits },
+      };
     },
   },
 ];
@@ -1467,6 +1710,7 @@ for (const c of CRITERIA) {
   console.log(`[${pass ? 'PASS' : 'FAIL'}] ${c.id}. ${c.title} (${(results.at(-1) ?? { duration_s: 0 }).duration_s}s)`);
 }
 
+results.sort((a, b) => a.id - b.id);
 fs.mkdirSync(OUT, { recursive: true });
 fs.writeFileSync(path.join(OUT, 'report.json'), JSON.stringify(results, null, 2));
 const md = [

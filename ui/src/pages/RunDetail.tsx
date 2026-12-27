@@ -1,21 +1,25 @@
-import { type ReactNode, useCallback, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useState } from 'react';
 import { ArtifactsPanel, EgressPanel } from '../components/ArtifactsPanel.tsx';
 import { Gallery } from '../components/Gallery.tsx';
 import { LiveFeed, LiveProgress, StepLog } from '../components/LiveProgress.tsx';
+import { ConfirmDialog } from '../components/Modal.tsx';
 import { NetworkPanel } from '../components/NetworkPanel.tsx';
 import { Banner } from '../components/Panel.tsx';
 import { PlanPanel } from '../components/PlanPanel.tsx';
-import { CriteriaPanel, VerdictPanel } from '../components/ReportPanel.tsx';
+import { CriteriaPanel, EndedPanel, VerdictPanel } from '../components/ReportPanel.tsx';
 import { StatusBadge } from '../components/StatusBadge.tsx';
 import { Tabs } from '../components/Tabs.tsx';
+import { Time } from '../components/Time.tsx';
 import { Timeline, timelineRows } from '../components/Timeline.tsx';
 import { VideoPanel } from '../components/VideoPanel.tsx';
-import { apiPost, type Plan, type RunDetail } from '../lib/api.ts';
+import { apiPost, errorText, type Plan, type RunDetail } from '../lib/api.ts';
 import { groupScreenshots } from '../lib/gallery.ts';
+import { useMounted, useNow, usePageTitle } from '../lib/hooks.ts';
 import { currentParams, nav, replaceQuery, useHashParams } from '../lib/router.ts';
-import { badgeOf, fmtCount, fmtDateTime, fmtDuration, fmtElapsed } from '../lib/status.ts';
+import { badgeOf, EXIT_HELP, fmtClock, fmtCount, fmtDuration, fmtElapsed } from '../lib/status.ts';
 import { type RunTab, tabOf, withTab } from '../lib/tabs.ts';
-import { useRunDetail } from '../lib/useRunDetail.ts';
+import { type LinkState, useRunDetail } from '../lib/useRunDetail.ts';
+import { NotFound } from './NotFound.tsx';
 
 export const titleOf = (detail: RunDetail | null, id: string): string => {
   const t = (detail?.request as { form?: { title?: unknown } } | null)?.form?.title;
@@ -25,9 +29,29 @@ export const titleOf = (detail: RunDetail | null, id: string): string => {
 const modelOf = (detail: RunDetail | null): string | null =>
   detail?.report?.model ?? detail?.run?.model ?? ((detail?.request as { model?: unknown } | null)?.model as string | undefined) ?? null;
 
-function Readout({ k, children, tone }: { k: string; children: ReactNode; tone?: string }) {
+const LINK_TEXT: Record<LinkState, string> = { live: 'Live', connecting: 'Connecting…', reconnecting: 'Reconnecting…' };
+const APPROVAL_TIMEOUT_S = 1800; // the harness default when the spec sets no approval_timeout_s
+/** Stopping takes up to 30 s (the runner's grace period); after this, Cancel is offered again. */
+const CANCEL_PATIENCE_MS = 60_000;
+
+/** How long is left to approve the plan before the harness cancels the run. */
+function ApprovalCountdown({ since, timeoutS }: { since: string; timeoutS: number }) {
+  const deadline = Date.parse(since) + timeoutS * 1000;
+  const left = (deadline - useNow(true)) / 1000;
+  if (Number.isNaN(left)) return null;
+  return left > 0 ? (
+    <span>
+      {' '}
+      Time left: <strong className="mono">{fmtElapsed(left)}</strong> (until {fmtClock(new Date(deadline))}), then the run is cancelled.
+    </span>
+  ) : (
+    <span> The approval time is over; the run is being cancelled.</span>
+  );
+}
+
+function Readout({ k, children, tone, title }: { k: string; children: ReactNode; tone?: string; title?: string }) {
   return (
-    <div className="readout" data-tone={tone}>
+    <div className="readout" data-tone={tone} title={title}>
       <dt>{k}</dt>
       <dd>{children}</dd>
     </div>
@@ -46,11 +70,15 @@ function TabPanel({ id, active, children }: { id: RunTab; active: RunTab; childr
 
 export function RunDetailPage({ id }: { id: string }) {
   const data = useRunDetail(id);
-  const { detail, run, phase, terminal, progress, shots, liveStatus } = data;
+  const { detail, run, end, status, terminal, progress, shots } = data;
+  const phase = status?.phase ?? null;
   const params = useHashParams();
   const tab = tabOf(params.get('tab'));
   const setTab = (t: RunTab) => replaceQuery(withTab(currentParams(), t));
-  const [actionBusy, setActionBusy] = useState(false);
+  const mounted = useMounted();
+  const [rerunning, setRerunning] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [confirmCancel, setConfirmCancel] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [net, setNet] = useState<{ requests: number; failed: number } | null>(null);
   const onNet = useCallback((s: { requests: number; failed: number }) => setNet(s), []);
@@ -64,38 +92,68 @@ export function RunDetailPage({ id }: { id: string }) {
     await post('reject', {});
     await data.reload();
   };
-  const act = async (action: 'cancel' | 'rerun') => {
-    setActionBusy(true);
+  const onCancel = async () => {
+    setCancelling(true);
     setActionError(null);
     try {
-      if (action === 'rerun') {
-        const r = await post<{ run_id: string }>('rerun', {});
-        nav(`/run/${r.run_id}`);
-      } else {
-        await post('cancel', {});
-        await data.reload();
-      }
+      await post('cancel', {});
+      await data.reload();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setActionBusy(false);
+      setActionError(errorText(err));
+      setCancelling(false);
     }
   };
+  const onRerun = async () => {
+    setRerunning(true);
+    setActionError(null);
+    try {
+      const r = await post<{ run_id: string }>('rerun', {});
+      if (mounted.current) nav(`/run/${r.run_id}`);
+    } catch (err) {
+      setActionError(errorText(err));
+    } finally {
+      setRerunning(false);
+    }
+  };
+  useEffect(() => {
+    if (!cancelling) return;
+    const t = window.setTimeout(() => setCancelling(false), CANCEL_PATIENCE_MS);
+    return () => window.clearTimeout(t);
+  }, [cancelling]);
 
-  const statusText = run?.status ?? phase ?? detail?.runner_state ?? 'submitted';
+  const statusText = run?.status ?? end?.status ?? phase ?? detail?.display_status ?? 'loading';
   const badge = badgeOf(statusText);
   const latestShot = shots.at(-1) ?? progress?.latest_screenshot ?? null;
-  const currentPlanStep = progress?.plan_step ?? liveStatus?.plan_step ?? detail?.status?.plan_step ?? null;
-  const awaiting = phase === 'awaiting_approval';
+  const currentPlanStep = progress?.plan_step ?? status?.plan_step ?? null;
+  const awaiting = !terminal && phase === 'awaiting_approval';
   const report = detail?.report ?? null;
   const egress = run?.egress ?? report?.egress ?? null;
   const error = actionError ?? data.error;
   const tokens = run?.tokens ?? progress?.counters.tokens ?? null;
+  const exitCode = run ? run.exit_code : end?.exit_code;
   const steps = run?.steps ?? progress?.counters.steps ?? null;
   const evidenceCount = groupScreenshots(report, shots).reduce((n, g) => n + g.paths.length, 0);
   const eventCount = timelineRows(data.events).length;
-  const showPlan = awaiting || terminal || !(progress?.plan_steps.length ?? 0);
-  const link = terminal ? 'sealed' : data.sseState === 'open' ? 'live' : 'linking';
+  const showPlan = terminal || !(progress?.plan_steps.length ?? 0);
+  const approvalTimeout = Number(detail?.spec?.approval_timeout_s ?? APPROVAL_TIMEOUT_S);
+  const title = titleOf(detail, id);
+  usePageTitle(data.missing ? 'Run not found' : `${badge.text.toUpperCase()} · ${title}`);
+  if (data.missing)
+    return <NotFound title="Run not found">There is no run {id}. It may have been deleted, or the link is incomplete.</NotFound>;
+
+  const planPanel = (
+    <PlanPanel
+      runId={id}
+      plan={detail?.plan ?? null}
+      reportSteps={report?.plan?.steps}
+      liveSteps={progress?.plan_steps}
+      currentStep={terminal ? null : currentPlanStep}
+      ended={terminal}
+      editable={awaiting}
+      onApprove={onApprove}
+      onReject={onReject}
+    />
+  );
 
   return (
     <div className="page run" data-tone={badge.terminal ? undefined : 'live'}>
@@ -109,37 +167,42 @@ export function RunDetailPage({ id }: { id: string }) {
         </p>
         <div className="run-head-main">
           <div className="run-title">
-            <h1>{titleOf(detail, id)}</h1>
+            <h1 tabIndex={-1}>{title}</h1>
             <div className="run-state">
-              <StatusBadge status={statusText} testId="phase" size="lg" />
-              {currentPlanStep && !terminal && <span className="mono state-step">plan step {currentPlanStep}</span>}
-              <span className={`link-state link-${link}`}>
-                {link === 'live' && <span className="rec-dot" aria-hidden="true" />}
-                {link === 'sealed' ? 'evidence sealed' : link === 'live' ? 'live via SSE' : 'connecting to live updates'}
+              <span role="status">
+                <StatusBadge status={statusText} testId="phase" size="lg" />
               </span>
+              {currentPlanStep && !terminal && <span className="mono state-step">plan step {currentPlanStep}</span>}
+              <span className="link-state" data-testid="link-state">
+                {!terminal && data.link === 'live' && <span className="rec-dot" aria-hidden="true" />}
+                {terminal ? 'Finished' : LINK_TEXT[data.link]}
+              </span>
+              {cancelling && !terminal && <span className="hint">Stopping the run; this can take about 30 seconds.</span>}
             </div>
           </div>
           <div className="run-actions">
-            <button type="button" className="btn danger" disabled={terminal || actionBusy} onClick={() => void act('cancel')}>
-              Cancel
+            <button type="button" className="btn danger" disabled={terminal || cancelling} onClick={() => setConfirmCancel(true)}>
+              {cancelling && !terminal ? 'Cancelling…' : 'Cancel'}
             </button>
-            <button type="button" className="btn" disabled={actionBusy} onClick={() => void act('rerun')}>
-              Rerun
+            <button type="button" className="btn" disabled={rerunning} onClick={() => void onRerun()}>
+              {rerunning ? 'Starting rerun…' : 'Rerun'}
             </button>
           </div>
         </div>
         <dl className="readouts">
-          <Readout k="Model">{modelOf(detail) ?? '—'}</Readout>
-          <Readout k="Started">{fmtDateTime(run?.started_at ?? null)}</Readout>
+          <Readout k="Model">{modelOf(detail) ?? run?.model ?? '—'}</Readout>
+          <Readout k="Started">
+            <Time iso={run?.started_at ?? null} />
+          </Readout>
           <Readout k="Duration">
             {run ? fmtDuration(run.started_at ?? null, run.ended_at ?? null) : fmtElapsed(progress?.counters.elapsed_s)}
           </Readout>
           <Readout k="Steps">{steps ?? '—'}</Readout>
           <Readout k="Tokens in/out">{tokens ? `${fmtCount(tokens.input ?? 0)} / ${fmtCount(tokens.output ?? 0)}` : '—'}</Readout>
-          <Readout k="Exit" tone={run?.exit_code ? 'bad' : undefined}>
-            {run?.exit_code ?? '—'}
+          <Readout k="Exit code" tone={exitCode ? 'bad' : undefined} title={EXIT_HELP}>
+            {exitCode ?? '—'}
           </Readout>
-          <Readout k="Egress denied" tone={egress?.denied.length ? 'bad' : undefined}>
+          <Readout k="Blocked requests" tone={egress?.denied.length ? 'bad' : undefined} title="Requests to hosts this run may not reach">
             {egress ? egress.denied.reduce((n, d) => n + d.count, 0) : '—'}
           </Readout>
           <Readout k="Chrome">{run?.chrome_version ?? report?.chrome_version ?? '—'}</Readout>
@@ -149,7 +212,10 @@ export function RunDetailPage({ id }: { id: string }) {
       {error && <Banner tone="bad">{error}</Banner>}
       {awaiting && (
         <Banner tone="warn">
-          <strong>Awaiting approval.</strong> The agent has planned this run and is paused. Review the plan below.
+          <span role="status">
+            <strong>Awaiting approval.</strong> The agent has planned this run and is paused. Review the plan below.
+          </span>
+          {status && <ApprovalCountdown since={status.updated_at} timeoutS={approvalTimeout} />}
         </Banner>
       )}
 
@@ -167,29 +233,21 @@ export function RunDetailPage({ id }: { id: string }) {
       />
 
       <TabPanel id="overview" active={tab}>
-        {!terminal && (
+        {awaiting && planPanel}
+        {!terminal && !awaiting && (
           <>
             <div className="monitor">
-              <LiveFeed runId={id} shot={latestShot} label={currentPlanStep ?? badge.text} awaiting={awaiting} />
+              <LiveFeed runId={id} shot={latestShot} label={currentPlanStep ?? badge.text} />
               <LiveProgress progress={progress} fallbackPhase={phase} plan={detail?.plan ?? null} />
             </div>
-            {!awaiting && <StepLog progress={progress} />}
+            <StepLog progress={progress} />
           </>
         )}
+        {end && <EndedPanel end={end} />}
         <VerdictPanel runId={id} report={report} run={run} />
-        <VideoPanel runId={id} data={data.chapters} />
+        {report?.artifacts.video !== null && <VideoPanel runId={id} data={data.chapters} />}
         <CriteriaPanel runId={id} report={report} />
-        {showPlan && (
-          <PlanPanel
-            plan={detail?.plan ?? null}
-            reportSteps={report?.plan?.steps}
-            liveSteps={progress?.plan_steps}
-            currentStep={terminal ? null : currentPlanStep}
-            editable={awaiting}
-            onApprove={onApprove}
-            onReject={onReject}
-          />
-        )}
+        {!awaiting && showPlan && planPanel}
       </TabPanel>
       <TabPanel id="evidence" active={tab}>
         <Gallery runId={id} report={report} names={shots} />
@@ -198,7 +256,11 @@ export function RunDetailPage({ id }: { id: string }) {
         <Timeline events={data.events} maxRows={terminal ? undefined : 200} />
       </TabPanel>
       <TabPanel id="network" active={tab}>
-        {detail ? <NetworkPanel runId={id} live={!terminal} onSummary={onNet} /> : <p className="empty">Loading…</p>}
+        {detail ? (
+          <NetworkPanel runId={id} live={!terminal} active={tab === 'network'} onSummary={onNet} />
+        ) : (
+          <p className="empty">Loading…</p>
+        )}
       </TabPanel>
       <TabPanel id="artifacts" active={tab}>
         <div className="split">
@@ -206,6 +268,16 @@ export function RunDetailPage({ id }: { id: string }) {
           {detail && <ArtifactsPanel runId={id} files={detail.artifacts ?? []} terminal={terminal} />}
         </div>
       </TabPanel>
+      <ConfirmDialog
+        open={confirmCancel}
+        onClose={() => setConfirmCancel(false)}
+        onConfirm={() => void onCancel()}
+        title="Cancel this run?"
+        confirmLabel="Cancel run"
+        keepLabel="Keep running"
+      >
+        The agent stops and the run ends without a verdict. This cannot be undone, but you can rerun it.
+      </ConfirmDialog>
     </div>
   );
 }

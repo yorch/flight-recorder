@@ -1,30 +1,117 @@
 import crypto from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
+import * as z from 'zod';
 import { parseTestSpec, type TestSpec, type TestSpecInput } from '../config.ts';
-import { providerOf } from '../runner/request.ts';
+import { errorText, formatZodError, readBody } from '../http-util.ts';
+import { isReservedSecret } from '../reserved-secrets.ts';
+import { providerOf, unknownModel } from '../runner/request.ts';
+import { parseMultipart, type UploadedFile } from './multipart.ts';
 
 export class FormError extends Error {}
 
-export interface CredentialInput {
-  name: string;
-  input_types: string[];
-  origins?: string[];
-}
+const MAX_UPLOAD_FILES = 20; // §16.2
+const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024; // §16.2
+const MULTIPART_CAP = MAX_UPLOAD_FILES * MAX_UPLOAD_FILE_BYTES + 128 * 1024; // + framing slack
+
+const CredentialSchema = z.object({
+  name: z.string(),
+  input_types: z.array(z.string()),
+  origins: z.array(z.string()).optional(),
+});
 
 /** The new-run form (§16.2), as decoded from JSON or multipart fields. */
-export interface RunForm {
-  title?: string;
-  instructions: string;
-  start_url: string;
-  model: string; // '<provider>/<id>', 'stub', or 'stub/<label>'
-  allowed_origins?: string[];
-  allowed_hosts?: string[];
-  credentials?: CredentialInput[];
-  budgets?: { max_steps?: number; timeout_s?: number; max_model_tokens?: number };
-  review_plan?: boolean;
-  approval_timeout_s?: number;
-  network?: 'full' | 'limited' | 'offline'; // §15.1 browser egress preset (default 'limited')
-  assets?: string[];
-  stub_script?: unknown; // stub provider: script object (or JSON text) written to stub/script.json
+const RunFormSchema = z.object({
+  title: z.string().optional(),
+  instructions: z.string(),
+  start_url: z.string(),
+  model: z.string(), // '<provider>/<id>', 'stub', or 'stub/<label>'
+  allowed_origins: z.array(z.string()).optional(), // in addition to the start origin
+  allowed_hosts: z.array(z.string()).optional(),
+  credentials: z.array(CredentialSchema).optional(),
+  budgets: z
+    .object({ max_steps: z.number().optional(), timeout_s: z.number().optional(), max_model_tokens: z.number().optional() })
+    .optional(),
+  review_plan: z.boolean().optional(),
+  approval_timeout_s: z.number().optional(),
+  network: z.enum(['full', 'limited', 'offline']).optional(), // §15.1 browser egress preset (default 'limited')
+  assets: z.array(z.string()).optional(),
+  stub_script: z.unknown().optional(), // stub provider: script object (or JSON text) written to stub/script.json
+});
+export type RunForm = z.infer<typeof RunFormSchema>;
+
+/** Free text: taken as typed, never parsed (a title may be `404`). */
+const textField = (v: unknown): unknown => (v === null || v === '' ? undefined : v);
+
+/** Structured fields arrive as JSON text (multipart) or native values (JSON body). */
+const jsonField = (v: unknown): unknown => {
+  if (v === null) return undefined;
+  if (typeof v !== 'string') return v;
+  const t = v.trim();
+  if (t === '') return undefined;
+  try {
+    return JSON.parse(t) ?? undefined;
+  } catch {
+    return t;
+  }
+};
+
+/** A list: native array, JSON array text, or comma-separated text. */
+const listField = (v: unknown): unknown => {
+  if (typeof v !== 'string') return v ?? undefined;
+  if (v.trim().startsWith('[')) return jsonField(v);
+  const items = v
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return items.length > 0 ? items : undefined;
+};
+
+export function formFromBody(fields: Record<string, unknown>, uploads: string[] = []): RunForm {
+  const budgets = jsonField(fields.budgets);
+  const budgetOf = (k: string) => jsonField(fields[k]) ?? jsonField((budgets as Record<string, unknown> | undefined)?.[k]);
+  const declared = listField(fields.assets) ?? [];
+  const raw = {
+    title: textField(fields.title),
+    instructions: textField(fields.instructions) ?? '',
+    start_url: textField(fields.start_url) ?? '',
+    model: textField(fields.model) ?? '',
+    allowed_origins: listField(fields.allowed_origins),
+    allowed_hosts: listField(fields.allowed_hosts),
+    credentials: jsonField(fields.credentials),
+    budgets: { max_steps: budgetOf('max_steps'), timeout_s: budgetOf('timeout_s'), max_model_tokens: budgetOf('max_model_tokens') },
+    review_plan: jsonField(fields.review_plan),
+    approval_timeout_s: jsonField(fields.approval_timeout_s),
+    network: textField(fields.network),
+    assets: Array.isArray(declared) ? [...new Set([...declared, ...uploads])] : declared,
+    stub_script: jsonField(fields.stub_script),
+  };
+  const parsed = RunFormSchema.safeParse(raw);
+  if (!parsed.success) throw new FormError(formatZodError(parsed.error));
+  return parsed.data;
+}
+
+export async function parseRunForm(req: IncomingMessage): Promise<{ form: RunForm; files: UploadedFile[] }> {
+  const ct = String(req.headers['content-type'] ?? '');
+  if (ct.split(';')[0].trim().toLowerCase() === 'multipart/form-data') {
+    const body = await readBody(req, MULTIPART_CAP);
+    const { fields, files } = parseMultipart(body, ct, { maxFiles: MAX_UPLOAD_FILES, maxFileBytes: MAX_UPLOAD_FILE_BYTES });
+    const names = files.map((f) => f.filename);
+    return { form: formFromBody(fields, names), files };
+  }
+  const body = parseJsonBody(await readBody(req));
+  return { form: formFromBody(body), files: [] };
+}
+
+/** A JSON object body; empty means {}. */
+export function parseJsonBody(body: Buffer): Record<string, unknown> {
+  let v: unknown;
+  try {
+    v = JSON.parse(body.toString('utf8') || '{}');
+  } catch {
+    throw new FormError('invalid JSON body');
+  }
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new FormError('the body must be a JSON object');
+  return v as Record<string, unknown>;
 }
 
 /** §16.2: upload names are sanitised to [A-Za-z0-9._-]; null means unusable. */
@@ -49,14 +136,13 @@ const DEFAULT_STUB_SCRIPT = { turns: [{ action: { kind: 'done', status: 'PASSED'
 export function resolveModel(form: RunForm): string {
   const m = (form.model ?? '').trim();
   if (!m) throw new FormError('model is required');
-  if (m === 'stub' || m.startsWith('stub/')) return 'stub//run-input/stub/script.json';
-  if (!providerOf(m)) throw new FormError(`unknown model provider in '${m}' (expected anthropic|openai|stub)`);
+  if (isStubModel(m)) return 'stub//run-input/stub/script.json';
+  if (!providerOf(m)) throw new FormError(unknownModel(m));
   return m;
 }
 
-export function isStubModel(model: string): boolean {
-  return model === 'stub' || model.startsWith('stub/');
-}
+/** 'stub' or 'stub/<label>': the form's names for the stub provider. */
+const isStubModel = (model: string): boolean => /^\s*stub(\/|\s*$)/.test(model);
 
 /** Stub script text for stub/script.json in the request dir (null for real providers). */
 export function stubScriptText(form: RunForm): string | null {
@@ -77,7 +163,7 @@ export function stubScriptText(form: RunForm): string | null {
 /**
  * §16.2 form → spec.json: title→name, instructions→goal, credentials→secret bindings
  * (origins default to the start origin), extra hosts→allowed_hosts, budgets, review_plan,
- * assets. The result is validated with the TestSpec zod; allowed_origins defaults apply.
+ * assets. The start origin is always allowed; extra origins add to it. Validated with the TestSpec zod.
  */
 export function buildSpec(form: RunForm): TestSpec {
   const instructions = (form.instructions ?? '').trim();
@@ -93,8 +179,9 @@ export function buildSpec(form: RunForm): TestSpec {
 
   const secrets: Record<string, { origins: string[]; input_types: string[] }> = {};
   for (const c of form.credentials ?? []) {
-    if (!/^[A-Za-z0-9_]+$/.test(c.name ?? '')) throw new FormError(`invalid credential name '${String(c.name)}'`);
-    if (!Array.isArray(c.input_types) || c.input_types.length === 0 || c.input_types.some((t) => typeof t !== 'string' || !t)) {
+    if (!/^[A-Za-z0-9_]+$/.test(c.name)) throw new FormError(`invalid credential name '${c.name}'`);
+    if (isReservedSecret(c.name)) throw new FormError(`'${c.name}' is a platform key and cannot be used as a credential`);
+    if (c.input_types.length === 0 || c.input_types.some((t) => !t)) {
       throw new FormError(`credential '${c.name}' needs a non-empty input_types list`);
     }
     secrets[c.name] = { origins: c.origins?.length ? c.origins : [startOrigin], input_types: c.input_types };
@@ -102,7 +189,7 @@ export function buildSpec(form: RunForm): TestSpec {
 
   const assets: string[] = [];
   for (const a of form.assets ?? []) {
-    if (typeof a !== 'string' || sanitizeFilename(a) !== a) throw new FormError(`invalid asset name '${String(a)}'`);
+    if (sanitizeFilename(a) !== a) throw new FormError(`invalid asset name '${a}'`);
     if (!assets.includes(a)) assets.push(a);
   }
 
@@ -110,7 +197,7 @@ export function buildSpec(form: RunForm): TestSpec {
     name: (form.title ?? '').trim().slice(0, 80) || 'run',
     goal: instructions,
     start_url: form.start_url,
-    allowed_origins: form.allowed_origins?.length ? form.allowed_origins : [startOrigin],
+    allowed_origins: [...new Set([startOrigin, ...(form.allowed_origins ?? []).map((o) => o.replace(/\/$/, ''))])],
   };
   const title = (form.title ?? '').trim().slice(0, 80);
   if (title) raw.title = title;
@@ -127,6 +214,6 @@ export function buildSpec(form: RunForm): TestSpec {
   try {
     return parseTestSpec(raw);
   } catch (err) {
-    throw new FormError(`invalid run parameters: ${err instanceof Error ? err.message : String(err)}`);
+    throw new FormError(`invalid run parameters: ${errorText(err, raw)}`);
   }
 }

@@ -25,19 +25,24 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { type Jwks, verifyAccessJwt } from './access-jwt.ts';
+import { splitHostPort } from '../src/host-port.ts';
+import { createJwksCache, type Jwks, kidOf, verifyAccessJwt } from './access-jwt.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-function splitHostPort(value: string, fallbackPort: number): { host: string; port: number } {
-  const at = value.lastIndexOf(':');
-  if (at < 0) return { host: value, port: fallbackPort };
-  return { host: value.slice(0, at), port: Number(value.slice(at + 1)) || fallbackPort };
+function address(name: string, port: number): { host: string; port: number } {
+  try {
+    return splitHostPort(process.env[name] ?? '', { host: '127.0.0.1', port });
+  } catch (err) {
+    console.error(`gate: ${name}: ${(err as Error).message}`);
+    process.exit(2);
+  }
 }
 
-const listen = splitHostPort(process.env.GATE_BIND ?? '127.0.0.1:7072', 7072);
-const upstreamAddr = splitHostPort(process.env.GATE_UPSTREAM ?? '127.0.0.1:7070', 7070);
+const listen = address('GATE_BIND', 7072); // port 0: any free port
+const upstreamAddr = address('GATE_UPSTREAM', 7070);
 const secretsDir = process.env.SECRETS_DIR ?? path.join(ROOT, 'secrets');
 
 const readSecret = (file: string): string => {
@@ -78,35 +83,25 @@ function authorized(header: string | undefined): boolean {
 const accessTeam = (process.env.GATE_ACCESS_TEAM_DOMAIN ?? '').trim();
 const accessAud = (process.env.GATE_ACCESS_AUD ?? '').trim();
 const accessJwksUrl = process.env.GATE_ACCESS_JWKS_URL || (accessTeam ? `https://${accessTeam}/cdn-cgi/access/certs` : '');
-const JWKS_TTL_MS = 60 * 60 * 1000;
-let jwksCache: { at: number; jwks: Jwks } | null = null;
-let jwksInFlight: Promise<Jwks | null> | null = null;
 
-async function jwks(): Promise<Jwks | null> {
-  if (jwksCache && Date.now() - jwksCache.at < JWKS_TTL_MS) return jwksCache.jwks;
-  if (jwksInFlight) return jwksInFlight;
-  jwksInFlight = (async () => {
-    try {
-      const res = await fetch(accessJwksUrl, { signal: AbortSignal.timeout(10_000) });
-      if (!res.ok) throw new Error(`JWKS ${res.status}`);
-      const body = (await res.json()) as Jwks;
-      if (!Array.isArray(body?.keys)) throw new Error('JWKS has no keys');
-      jwksCache = { at: Date.now(), jwks: body };
-      return body;
-    } catch (err) {
-      console.log(`gate: could not load Access JWKS from ${accessJwksUrl}: ${err instanceof Error ? err.message : String(err)}`);
-      return jwksCache?.jwks ?? null; // stale keys still beat locking the operator out
-    } finally {
-      jwksInFlight = null;
-    }
-  })();
-  return jwksInFlight;
-}
+const jwksFor = createJwksCache(async () => {
+  try {
+    const res = await fetch(accessJwksUrl, { signal: AbortSignal.timeout(10_000) });
+    if (!res.ok) throw new Error(`JWKS ${res.status}`);
+    const body = (await res.json()) as Jwks;
+    if (!Array.isArray(body?.keys)) throw new Error('JWKS has no keys');
+    return body;
+  } catch (err) {
+    console.log(`gate: could not load Access JWKS from ${accessJwksUrl}: ${err instanceof Error ? err.message : String(err)}`);
+    throw err;
+  }
+});
 
 /** True when Cloudflare Access vouched for this request (valid, signed assertion). */
 async function viaAccess(header: string | string[] | undefined): Promise<boolean> {
   if (!accessTeam || !accessAud || typeof header !== 'string' || header === '') return false;
-  const keys = await jwks();
+  const kid = kidOf(header);
+  const keys = kid ? await jwksFor(kid) : null;
   if (!keys) return false;
   return verifyAccessJwt(header, keys, { teamDomain: accessTeam, aud: accessAud }) !== null;
 }
@@ -129,7 +124,8 @@ const server = http.createServer((req, res) => {
 
     const proxy = http.request({ host: upstreamAddr.host, port: upstreamAddr.port, method: req.method, path: req.url, headers }, (up) => {
       res.writeHead(up.statusCode ?? 502, up.headers);
-      up.pipe(res);
+      // Ends the client's response when the upstream dies mid-stream, so an EventSource reconnects.
+      pipeline(up, res, () => {});
     });
     proxy.on('error', (err) => {
       if (!res.headersSent) {
@@ -153,10 +149,10 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(listen.port, listen.host, () => {
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : listen.port;
   const access = accessTeam && accessAud ? `, access=${accessTeam} aud=${accessAud.slice(0, 8)}…` : '';
-  console.log(
-    `GATE_LISTENING http://${listen.host}:${listen.port} -> http://${upstreamAddr.host}:${upstreamAddr.port} (user=${user}${access})`,
-  );
+  console.log(`GATE_LISTENING http://${listen.host}:${port} -> http://${upstreamAddr.host}:${upstreamAddr.port} (user=${user}${access})`);
 });
 
 const stop = (signal: string): void => {

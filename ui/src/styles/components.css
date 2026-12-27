@@ -167,9 +167,6 @@
 .panel-head h2 {
   margin-right: auto;
   color: var(--fg-2);
-  font: 600 var(--t-2xs) var(--font-mono);
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
 }
 .panel-meta {
   color: var(--fg-3);
@@ -185,12 +182,6 @@
   gap: var(--s4);
   padding: var(--s5);
   min-width: 0;
-}
-.sub-head {
-  color: var(--fg-3);
-  font: 600 var(--t-2xs) var(--font-mono);
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
 }
 .banner {
   display: block;
@@ -291,12 +282,6 @@
   padding: var(--s4);
   background: var(--bg-1);
 }
-.gauge span {
-  color: var(--fg-3);
-  font: 600 var(--t-2xs) var(--font-mono);
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-}
 .gauge strong {
   font: 500 var(--t-lg) var(--font-mono);
   color: var(--fg);
@@ -317,7 +302,7 @@ select,
 textarea {
   width: 100%;
   padding: 6px var(--s4);
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--line-input);
   border-radius: var(--r2);
   background: var(--bg-1);
   color: var(--fg);
@@ -337,7 +322,10 @@ textarea {
 input:hover,
 select:hover,
 textarea:hover {
-  border-color: var(--line-3);
+  border-color: var(--fg-3);
+}
+[aria-invalid="true"] {
+  border-color: var(--bad);
 }
 input:focus-visible,
 select:focus-visible,
@@ -377,14 +365,16 @@ input[type="file"]::file-selector-button {
 }
 .field {
   display: grid;
+  align-content: start;
   gap: var(--s2);
   min-width: 0;
 }
 .field > label {
   color: var(--fg-2);
-  font: 600 var(--t-2xs) var(--font-mono);
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
+}
+.field-error {
+  color: var(--bad);
+  font-size: var(--t-sm);
 }
 .check {
   display: inline-flex;
@@ -392,16 +382,12 @@ input[type="file"]::file-selector-button {
   gap: var(--s3);
   cursor: pointer;
 }
-.grid2,
-.grid3 {
+.grid2 {
   display: grid;
   gap: var(--s4);
 }
 .grid2 {
   grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-.grid3 {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 /* ---- Data tables ---- */
@@ -436,6 +422,12 @@ input[type="file"]::file-selector-button {
   scrollbar-width: thin;
   scrollbar-color: var(--line-2) transparent;
 }
+/* "Show more" under a long table. */
+.table-more {
+  display: flex;
+  align-items: center;
+  gap: var(--s4);
+}
 table {
   width: 100%;
   border-collapse: collapse;
@@ -465,10 +457,6 @@ thead th {
   top: 0;
   z-index: 1;
   background: var(--bg-3);
-  color: var(--fg-3);
-  font: 600 var(--t-2xs) var(--font-mono);
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
   white-space: nowrap;
 }
 .filter-row td {
@@ -601,6 +589,21 @@ dialog::backdrop {
 .keyhelp {
   width: min(460px, 92vw);
 }
+table.off {
+  opacity: 0.45;
+}
+.keyhelp-toggle {
+  padding: var(--s4) var(--s5);
+}
+.confirm {
+  width: min(460px, 92vw);
+}
+.confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--s3);
+}
 .key-k,
 .key-what {
   padding: var(--s3) var(--s5);
@@ -614,10 +617,12 @@ dialog::backdrop {
 }
 .lightbox[open] {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto auto;
 }
 .lightbox-bar {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: var(--s4);
@@ -650,6 +655,7 @@ dialog::backdrop {
   position: relative;
   display: grid;
   place-items: center;
+  min-width: 0;
   min-height: 0;
   padding: var(--s4) 56px;
   background: var(--bg-0);
@@ -721,4 +727,24 @@ dialog::backdrop {
   padding: var(--s3) var(--s5);
   color: var(--fg-3);
   font-size: var(--t-xs);
+}
+@media (max-width: 720px) {
+  .lightbox-caption {
+    flex-wrap: wrap;
+  }
+  .lightbox-stage {
+    padding: var(--s3) var(--s3) 60px;
+  }
+  .lightbox-nav {
+    top: auto;
+    bottom: var(--s3);
+    height: 44px;
+    transform: none;
+  }
+  .lightbox-nav::before {
+    inset: 14px;
+  }
+  .lightbox-hint {
+    display: none;
+  }
 }

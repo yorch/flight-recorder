@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { useTableState } from '../lib/useTableState.ts';
-import { type Column, DataTable } from './DataTable.tsx';
+import { type Column, DataTable, PAGE_ROWS } from './DataTable.tsx';
 
 interface Row {
   id: number;
@@ -122,5 +122,23 @@ describe('DataTable', () => {
     expect(v.getByText('detail for beta')).toBeTruthy();
     fireEvent.click(toggle);
     expect(v.queryByText('detail for beta')).toBeNull();
+  });
+
+  it('renders long tables a page at a time', () => {
+    const many = Array.from({ length: PAGE_ROWS + 50 }, (_, i) => ({ id: i, name: `n${i}`, kind: 'click', ms: i }));
+    const v = render(
+      <DataTable
+        label="Many"
+        columns={columns}
+        rows={many}
+        rowKey={(r) => r.id}
+        state={{ sort: null, q: '', filters: {} }}
+        onState={() => {}}
+        testId="things"
+      />,
+    );
+    expect(bodyNames(v.container)).toHaveLength(PAGE_ROWS);
+    fireEvent.click(v.getByText('Show 50 more'));
+    expect(bodyNames(v.container)).toHaveLength(PAGE_ROWS + 50);
   });
 });

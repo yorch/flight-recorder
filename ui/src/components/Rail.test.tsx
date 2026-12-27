@@ -39,6 +39,6 @@ describe('Rail', () => {
     // The rail precedes the canvas in DOM order; e2e drivers click the first
     // button:has-text("Cancel"|"Rerun"|"Approve plan"), so the rail must never offer one.
     for (const b of v.container.querySelectorAll('button')) expect(b.textContent).not.toMatch(/cancel|rerun|approve plan/i);
-    expect(v.getByText('control plane linked')).toBeTruthy();
+    expect(v.getByText('Connected')).toBeTruthy();
   });
 });

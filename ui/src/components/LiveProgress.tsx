@@ -129,19 +129,15 @@ export function StepLog({ progress }: { progress: LiveProgressData | null }) {
 }
 
 /** Latest browser observation, framed as a monitor feed. */
-export function LiveFeed({ runId, shot, label, awaiting }: { runId: string; shot: string | null; label: string; awaiting: boolean }) {
+export function LiveFeed({ runId, shot, label }: { runId: string; shot: string | null; label: string }) {
   if (!shot) {
     return (
-      <Panel title="Browser feed" className="feed-panel" meta="no signal">
+      <Panel title="Browser feed" className="feed-panel" meta="waiting">
         <div className="feed feed-empty">
           <p>
-            <strong>{awaiting ? 'Execution paused for plan review' : 'Waiting for the first observation'}</strong>
+            <strong>Waiting for the first observation</strong>
           </p>
-          <p className="hint">
-            {awaiting
-              ? 'Edit the plan below, then approve to start the browser.'
-              : 'The latest browser screenshot appears here as soon as the agent observes the page.'}
-          </p>
+          <p className="hint">The latest browser screenshot appears here as soon as the agent observes the page.</p>
         </div>
       </Panel>
     );

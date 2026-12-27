@@ -11,6 +11,7 @@ ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 # No manifest in this context: bun creates one and keeps the pin exact.
 RUN bun add --exact playwright@1.64.1
 
+COPY tests/acceptance/tools/e2e-common.mjs ./e2e-common.mjs
 COPY tests/acceptance/tools/ui-e2e.mjs ./ui-e2e.mjs
 COPY tests/acceptance/tools/live-progress-e2e.mjs ./live-progress-e2e.mjs
 

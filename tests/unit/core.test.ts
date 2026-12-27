@@ -41,6 +41,7 @@ describe('exitCode (§6.6)', () => {
     assert.equal(exitCode('PASSED', false), 0);
     assert.equal(exitCode('FAILED', false), 1);
     assert.equal(exitCode('UNVERIFIED', false), 3);
+    assert.equal(exitCode('CANCELLED', false), 4);
   });
   it('harness error wins', () => assert.equal(exitCode('PASSED', true), 2));
 });

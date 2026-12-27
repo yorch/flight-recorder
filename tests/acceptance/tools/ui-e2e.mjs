@@ -1,39 +1,21 @@
 // Criterion 29 driver (§16.4): headless Chromium against the real UI container.
-// Runs inside docker/e2e. The UI is published on the host at 127.0.0.1:7070; this
-// container reaches the host through host.docker.internal, so we relay container
-// 127.0.0.1:7070 -> host.docker.internal:7070. That keeps the page origin
-// 127.0.0.1:7070, which satisfies the server's Host/Origin guards unchanged.
-// Usage: docker run --rm --add-host host.docker.internal:host-gateway -v "$PWD/tests:/tests:ro" <img>
+// Runs inside docker/e2e; e2e-common.mjs relays to the UI published on the host.
+// Usage: docker run --rm --add-host host.docker.internal:host-gateway -v "$PWD/tests:/tests:ro" \
+//   -v "$PWD/tests/acceptance/tools/e2e-common.mjs:/e2e/e2e-common.mjs:ro" <img>
 // Prints progress lines and a final `E2E_RESULT {json}`; exit 0 on pass.
 
 import fs from 'node:fs';
-import net from 'node:net';
 import { chromium } from 'playwright';
+import { BASE, failer, startRelay, step } from './e2e-common.mjs';
 
 const TESTS = process.env.E2E_TESTS_DIR ?? '/tests';
-const UPSTREAM = process.env.UI_UPSTREAM ?? 'host.docker.internal:7070';
-const BASE = process.env.UI_BASE ?? 'http://127.0.0.1:7070';
-const RELAY_PORT = Number(new URL(BASE).port || 80);
 
 const ev = { phases: [] };
-const step = (msg) => console.log(`[e2e] ${msg}`);
 const seenPhase = (p) => {
   if (p && ev.phases.at(-1) !== p) ev.phases.push(p);
 };
 
-// --- loopback relay ---
-const [upHost, upPort] = UPSTREAM.split(':');
-const relay = net.createServer((c) => {
-  const u = net.createConnection(Number(upPort), upHost);
-  c.pipe(u).pipe(c);
-  c.on('error', () => {});
-  u.on('error', () => {});
-});
-await new Promise((res, rej) => {
-  relay.once('error', rej);
-  relay.listen(RELAY_PORT, '127.0.0.1', res);
-});
-step(`relay 127.0.0.1:${RELAY_PORT} -> ${UPSTREAM}`);
+const relay = await startRelay();
 
 const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 const blogStub = fs.readFileSync(`${TESTS}/stub/blog.json`, 'utf8');
@@ -61,13 +43,14 @@ const waitPhase = async (page, wanted, timeoutMs) => {
 };
 const runIdFromUrl = (page) => /#\/run\/([0-9a-f-]+)/.exec(page.url())?.[1] ?? '';
 
-const TERMINAL = ['passed', 'failed', 'unverified', 'cancelled'];
-
-const fail = (msg) => {
-  ev.error = msg;
-  console.log(`E2E_RESULT ${JSON.stringify({ ...ev, ok: false })}`);
-  process.exit(1);
+const TERMINAL = ['passed', 'failed', 'unverified', 'cancelled', 'error'];
+// Cancelling ends a run, so the console asks for confirmation first.
+const cancelRun = async () => {
+  await page.click('.run-actions button:has-text("Cancel")');
+  await page.click('[data-testid="confirm-action"]');
 };
+
+const fail = failer(ev);
 
 let browser;
 try {
@@ -171,7 +154,7 @@ try {
   await page.waitForSelector('[data-testid="phase"]', { timeout: 30000 });
   await waitPhase(page, ['awaiting approval', 'running', 'planning', 'starting', 'queued'], 120000);
   step(`cancelling rerun ${ev.rerunId}`);
-  await page.click('button:has-text("Cancel")');
+  await cancelRun();
   ev.rerunCancel = await waitPhase(page, TERMINAL, 180000);
 
   // (6) A long-running (sleep-loop) stub run cancelled while running.
@@ -187,9 +170,14 @@ try {
   ev.cancelRunId = runIdFromUrl(page);
   step(`cancelling ${ev.cancelRunId}`);
   await waitPhase(page, ['running'], 300000);
-  await page.click('button:has-text("Cancel")');
+  await cancelRun();
   ev.cancelStatus = await waitPhase(page, TERMINAL, 300000);
 } catch (err) {
+  // What the console itself told the user, for the report.
+  ev.alerts = await page
+    .locator('[role="alert"]')
+    .allTextContents()
+    .catch(() => []);
   fail(err instanceof Error ? (err.stack ?? err.message) : String(err));
 }
 

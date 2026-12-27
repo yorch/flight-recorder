@@ -16,7 +16,6 @@ coveragePathIgnorePatterns = [
   'src/postprocess/render.ts',
   'src/postprocess/cli.ts',
   'src/runner/index.ts',
-  'src/runner/manager.ts',
   'src/server/index.ts',
   # Types only: bun instruments executable code, so this never appears and the
   # gate would otherwise report it as missing.
@@ -26,7 +25,7 @@ coveragePathIgnorePatterns = [
   'scripts/coverage-gate.ts',
   'scripts/site/build-docs.ts',
   'scripts/site/check-links.ts',
-  # Tunnel gate for the control plane: host deploy glue (sockets + proxying), smoke-
-  # tested through the tunnel (AGENTS.md, "exposing the console"), not by unit tests.
+  # Tunnel gate for the control plane: tests/unit/ui-gate.test.ts drives it as a child
+  # process, which bun's coverage does not instrument.
   'scripts/ui-gate.ts',
 ]

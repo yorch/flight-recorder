@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
-import { apiGet, type RunRow } from './api.ts';
+import { apiGet, errorText, type RunRow } from './api.ts';
+import { startPoll } from './poll.ts';
 import { isTerminalRow } from './status.ts';
 
 // One shared poller for GET /api/runs: the rail roster and the runs board read
@@ -14,7 +15,7 @@ export interface RunsSnapshot {
 
 let snap: RunsSnapshot = { runs: null, error: null, updatedAt: null };
 const listeners = new Set<() => void>();
-let timer: ReturnType<typeof setTimeout> | null = null;
+let stop: (() => void) | null = null;
 
 const emit = () => {
   for (const l of listeners) l();
@@ -27,7 +28,7 @@ export async function refreshRuns(): Promise<RunRow[] | null> {
     emit();
     return runs;
   } catch (err) {
-    snap = { ...snap, error: err instanceof Error ? err.message : String(err) };
+    snap = { ...snap, error: errorText(err) };
     emit();
     return null;
   }
@@ -35,24 +36,14 @@ export async function refreshRuns(): Promise<RunRow[] | null> {
 
 export const pollDelay = (runs: readonly RunRow[] | null): number => (runs?.some((r) => !isTerminalRow(r)) ? 2000 : 5000);
 
-function schedule() {
-  if (timer !== null) clearTimeout(timer);
-  timer = null;
-  if (listeners.size === 0) return;
-  timer = setTimeout(() => {
-    void refreshRuns().then(schedule);
-  }, pollDelay(snap.runs));
-}
-
 export function subscribeRuns(cb: () => void): () => void {
   listeners.add(cb);
-  if (listeners.size === 1) void refreshRuns().then(schedule);
+  stop ??= startPoll(refreshRuns, () => pollDelay(snap.runs));
   return () => {
     listeners.delete(cb);
-    if (listeners.size === 0 && timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
+    if (listeners.size > 0) return;
+    stop?.();
+    stop = null;
   };
 }
 

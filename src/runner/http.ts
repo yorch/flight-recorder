@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { HttpError, json, readBody } from '../http-util.ts';
 import type { RunManager } from './manager.ts';
-import { loadRunRequest, RequestError, RUN_ID_RE, resolveRequestDir } from './request.ts';
+import { RequestError, RUN_ID_RE, resolveRequestDir } from './request.ts';
 import { tokenMatches } from './token.ts';
 
 export interface RunnerHttpDeps {
@@ -8,28 +9,6 @@ export interface RunnerHttpDeps {
   dataDir: string;
   manager: RunManager;
 }
-
-const json = (res: ServerResponse, code: number, body: unknown): void => {
-  res.writeHead(code, { 'content-type': 'application/json' });
-  res.end(JSON.stringify(body));
-};
-
-const readBody = (req: IncomingMessage, cap = 1024 * 1024): Promise<Buffer> =>
-  new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    req.on('data', (c: Buffer) => {
-      size += c.length;
-      if (size > cap) {
-        reject(new Error('body too large'));
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
-  });
 
 /** §16.1 runner API: bearer auth on every endpoint. */
 export function createRunnerHandler(deps: RunnerHttpDeps) {
@@ -46,21 +25,21 @@ export function createRunnerHandler(deps: RunnerHttpDeps) {
     }
     if (url.pathname === '/health' && req.method === 'GET') return json(res, 200, { ok: true });
 
+    if (url.pathname === '/runs' && req.method === 'GET') return json(res, 200, { runs: deps.manager.list() });
     if (url.pathname === '/runs' && req.method === 'POST') {
       let runId: string;
       try {
         const body = JSON.parse((await readBody(req)).toString('utf8')) as { run_id?: unknown };
         if (typeof body?.run_id !== 'string') return json(res, 400, { error: 'run_id required' });
         runId = body.run_id;
-      } catch {
+      } catch (err) {
+        if (err instanceof HttpError) return json(res, err.code, { error: err.message });
         return json(res, 400, { error: 'invalid JSON body' });
       }
       const dir = resolveRequestDir(deps.dataDir, runId);
       if (!dir) return json(res, 400, { error: 'invalid run_id' });
       try {
-        const request = loadRunRequest(dir, runId); // 400s: missing dir/files, bad spec, unknown provider
-        const state = deps.manager.enqueue(request, dir);
-        return json(res, 202, { run_id: runId, ...state });
+        return json(res, 202, deps.manager.submit(runId, dir)); // 400s: missing dir/files, links, bad spec, unknown provider or secret
       } catch (err) {
         if (err instanceof RequestError) return json(res, 400, { error: err.message });
         return json(res, 503, { error: err instanceof Error ? err.message : String(err) });

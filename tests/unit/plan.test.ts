@@ -17,7 +17,7 @@ const base: PlanVerdictInput = {
   claimed: 'PASSED' as const,
   harnessError: false,
   budgetExceeded: false,
-  assertions: [{ criterion: 'c1', passed: true }],
+  assertions: [{ criterion: 'c1', passed: true, kind: 'visible' }],
   stepDones: [
     { plan_step: 'p1', status: 'PASSED' as const },
     { plan_step: 'p2', status: 'PASSED' as const },
@@ -34,7 +34,7 @@ describe('computePlanVerdict (§15.5 table)', () => {
     ['budget exceeded -> FAILED', { budgetExceeded: true }, 'FAILED'],
     ['cancelled -> CANCELLED', { cancelled: true }, 'CANCELLED'],
     ['cancelled beats everything', { cancelled: true, harnessError: true }, 'CANCELLED'],
-    ['failed assertion -> FAILED', { assertions: [{ criterion: 'c1', passed: false }] }, 'FAILED'],
+    ['failed assertion -> FAILED', { assertions: [{ criterion: 'c1', passed: false, kind: 'visible' }] }, 'FAILED'],
     ['step_done FAILED -> FAILED', { stepDones: [...base.stepDones.slice(0, 1), { plan_step: 'p2', status: 'FAILED' }] }, 'FAILED'],
     ['claimed FAILED -> FAILED', { claimed: 'FAILED' }, 'FAILED'],
     [
@@ -58,9 +58,20 @@ describe('computePlanVerdict (§15.5 table)', () => {
       { evaluation: { ...evalOk, criteria: [{ id: 'c1', status: 'UNCLEAR', evidence: '', screenshots: [] }] } },
       'UNVERIFIED',
     ],
-    ['assertion for another criterion only -> UNVERIFIED', { assertions: [{ criterion: 'c9', passed: true }] }, 'UNVERIFIED'],
+    [
+      'assertion for another criterion only -> UNVERIFIED',
+      { assertions: [{ criterion: 'c9', passed: true, kind: 'visible' }] },
+      'UNVERIFIED',
+    ],
+    ['only assert_visual -> UNVERIFIED', { assertions: [{ criterion: 'c1', passed: true, kind: 'visual' }] }, 'UNVERIFIED'],
+    ['failed assert_visual -> FAILED', { assertions: [...base.assertions, { criterion: null, passed: false, kind: 'visual' }] }, 'FAILED'],
+    [
+      'contradictory evaluator entries -> UNVERIFIED',
+      { evaluation: { ...evalOk, criteria: [...evalOk.criteria, { id: 'c1', status: 'UNCLEAR', evidence: '', screenshots: [] }] } },
+      'UNVERIFIED',
+    ],
     ['missing step_done -> UNVERIFIED', { stepDones: [{ plan_step: 'p1', status: 'PASSED' }] }, 'UNVERIFIED'],
-    ['expect failing -> UNVERIFIED', { expectResults: [true, false] }, 'UNVERIFIED'],
+    ['expect failing -> FAILED', { expectResults: [true, false] }, 'FAILED'],
     ['expect passing -> PASSED', { expectResults: [true, true] }, 'PASSED'],
   ];
   for (const [name, over, want] of rows) {

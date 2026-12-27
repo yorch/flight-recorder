@@ -179,6 +179,24 @@ describe('resolveRefFor (stub helper)', () => {
     assert.equal(out.ref, 'e9');
     assert.ok(!('ref_for' in (out as object)));
   });
+  it('resolves lines with children, text, trailing attributes and escaped names', () => {
+    const lines = [
+      '- navigation "Main" [ref=e2]:',
+      '  - link "Home" [ref=e3] [cursor=pointer]:',
+      '  - textbox "Email" [active] [ref=e4]: "a: b"',
+      '  - button "Say \\"hi\\"" [disabled] [ref=f1e5]',
+      `  - 'heading "Step: 1" [level=1] [ref=e6]'`,
+    ].join('\n');
+    for (const [role, name, ref] of [
+      ['navigation', 'Main', 'e2'],
+      ['link', 'Home', 'e3'],
+      ['textbox', 'Email', 'e4'],
+      ['button', 'Say "hi"', 'f1e5'],
+      ['heading', 'Step: 1', 'e6'],
+    ]) {
+      assert.deepEqual(resolveRefFor({ ref_for: { role, name } }, lines), { ref });
+    }
+  });
   it('unresolved ref_for becomes e0', () => {
     const out = resolveRefFor({ ref_for: { role: 'button', name: 'Nope' } }, snap) as { ref: string };
     assert.equal(out.ref, 'e0');

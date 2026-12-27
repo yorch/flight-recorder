@@ -2,7 +2,7 @@ import { useMemo, useSyncExternalStore } from 'react';
 
 // Tiny hash router: '#/', '#/new', '#/run/<id>', each with an optional '?query'
 // that carries shareable view state (sorting, filters, search). No router lib.
-export type Route = { name: 'list' } | { name: 'new' } | { name: 'run'; id: string };
+export type Route = { name: 'list' } | { name: 'new' } | { name: 'run'; id: string } | { name: 'notfound' };
 
 const QUERY_EVENT = 'hashquerychange';
 
@@ -17,7 +17,7 @@ export function parseHash(hash: string): Route {
   const m = /^\/run\/([0-9]{8}-[0-9]{6}-[0-9a-f]{4})$/.exec(path);
   if (m?.[1]) return { name: 'run', id: m[1] };
   if (path === '/new') return { name: 'new' };
-  return { name: 'list' };
+  return { name: path === '/' ? 'list' : 'notfound' };
 }
 
 export function buildHash(path: string, params: URLSearchParams): string {

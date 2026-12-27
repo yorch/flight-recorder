@@ -18,6 +18,19 @@ printf '%s\n' "$AGENT_EGRESS_HOSTS" | tr ',' '\n' | sed '/^$/d; /:/!s/$/:443/' >
 # Browser egress preset (§2.4); an unexpected value conservatively falls back to the allowlist.
 NETWORK="$(jq -r '.network // "limited"' "$TEST_FILE")"
 
+# Never reachable through network:"full" unless listed (§2.4): this-host, private, CGNAT, loopback,
+# link-local (cloud metadata), benchmarking, multicast, reserved, Azure's metadata address, and the IPv6 equivalents.
+PRIVATE="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 168.63.129.16 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16"
+PRIVATE="$PRIVATE 198.18.0.0/15 224.0.0.0/3 ::/128 ::1 fc00::/7 fe80::/10 ff00::/8"
+
+domains() { # $1 = variable name, $2 = comma-separated hosts; prints them as dstdomain values
+  for h in $(printf '%s' "$2" | tr ',' ' '); do
+    printf '%s' "$h" | grep -Eq '^(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$' || { echo "gen-squid-conf: invalid $1 entry: '$h'" >&2; exit 1; }
+    case "$h" in '*.'*) h=".${h#??}" ;; esac
+    printf ' %s' "$h"
+  done
+}
+
 rules() { # $1 = acl prefix, $2 = listening-port acl, $3 = file of host:port lines
   i=0
   while IFS= read -r hp; do
@@ -27,7 +40,7 @@ rules() { # $1 = acl prefix, $2 = listening-port acl, $3 = file of host:port lin
     printf '%s' "$port" | grep -Eq '^[0-9]{1,5}$' || { echo "gen-squid-conf: invalid port in '$hp'" >&2; exit 1; }
     case "$host" in '*.'*) host=".${host#??}" ;; esac
     i=$((i + 1))
-    printf 'acl %s%d_host dstdomain %s\nacl %s%d_port port %s\nhttp_access allow %s %s%d_host %s%d_port\n' \
+    printf 'acl %s%d_host dstdomain -n %s\nacl %s%d_port port %s\nhttp_access allow %s %s%d_host %s%d_port\n' \
       "$1" "$i" "$host" "$1" "$i" "$port" "$2" "$1" "$i" "$1" "$i"
   done < "$3"
 }
@@ -36,7 +49,14 @@ rules() { # $1 = acl prefix, $2 = listening-port acl, $3 = file of host:port lin
   printf 'http_port 3128 name=browser\nhttp_port 3129 name=agent\n'
   printf 'acl browser_port myportname browser\nacl agent_port myportname agent\n'
   case "$NETWORK" in
-    full) printf 'http_access allow browser_port\n' ;;
+    full) # explicit entries first, then everything that is not a private address
+      rules x browser_port /tmp/browser-hosts
+      if [ -n "${EGRESS_PRIVATE_OK_HOSTS:-}" ]; then
+        private_ok="$(domains EGRESS_PRIVATE_OK_HOSTS "$EGRESS_PRIVATE_OK_HOSTS")"
+        printf 'acl private_ok dstdomain -n%s\nhttp_access allow browser_port private_ok\n' "$private_ok"
+      fi
+      printf 'acl private dst %s\nhttp_access deny browser_port private\nhttp_access allow browser_port\n' "$PRIVATE"
+      ;;
     offline) : ;; # no allow rules on 3128: every browser request hits "deny all"
     *) rules b browser_port /tmp/browser-hosts ;;
   esac
@@ -55,13 +75,8 @@ EOF
   if [ -n "${UPSTREAM_PROXY:-}" ]; then
     printf 'cache_peer %s parent %s 0 no-query default\n' "${UPSTREAM_PROXY%:*}" "${UPSTREAM_PROXY##*:}"
     if [ -n "${UPSTREAM_BYPASS:-}" ]; then
-      bypass=""
-      for h in $(printf '%s' "$UPSTREAM_BYPASS" | tr ',' ' '); do
-        printf '%s' "$h" | grep -Eq '^(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$' || { echo "gen-squid-conf: invalid UPSTREAM_BYPASS entry: '$h'" >&2; exit 1; }
-        case "$h" in '*.'*) h=".${h#??}" ;; esac
-        bypass="$bypass $h"
-      done
-      printf 'acl upstream_bypass dstdomain %s\nalways_direct allow upstream_bypass\n' "${bypass# }"
+      bypass="$(domains UPSTREAM_BYPASS "$UPSTREAM_BYPASS")"
+      printf 'acl upstream_bypass dstdomain -n%s\nalways_direct allow upstream_bypass\n' "$bypass"
     fi
     printf 'never_direct allow all\n'
   fi

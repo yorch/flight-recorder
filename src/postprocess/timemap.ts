@@ -81,6 +81,16 @@ export function mapTime(segments: Segment[], t: number): number {
 
 export const outputDuration = (segments: Segment[]): number => segments.reduce((acc, s) => acc + (s.inEnd - s.inStart) / s.speed, 0);
 
-/** Piecewise-linear remap as a flat sum, f(T) = Σ clip(T − a_i, 0, len_i) / speed_i, for ffmpeg's setpts. */
+/**
+ * Joins terms into a balanced, parenthesised sum. ffmpeg's expression parser caps
+ * the tree depth at 100, so a flat `a+b+c+…` chain fails from about 100 terms.
+ */
+export function sumExpr(terms: string[]): string {
+  if (terms.length < 2) return terms[0] ?? '0';
+  const mid = Math.ceil(terms.length / 2);
+  return `(${sumExpr(terms.slice(0, mid))}+${sumExpr(terms.slice(mid))})`;
+}
+
+/** Piecewise-linear remap as a sum, f(T) = Σ clip(T − a_i, 0, len_i) / speed_i, for ffmpeg's setpts. */
 export const setptsExpr = (segments: Segment[]): string =>
-  segments.map((s) => `${(1 / s.speed).toFixed(6)}*clip(T-${s.inStart.toFixed(3)},0,${(s.inEnd - s.inStart).toFixed(3)})`).join('+');
+  sumExpr(segments.map((s) => `${(1 / s.speed).toFixed(6)}*clip(T-${s.inStart.toFixed(3)},0,${(s.inEnd - s.inStart).toFixed(3)})`));

@@ -2,7 +2,10 @@ services:
   proxy:
     environment:
       UPSTREAM_BYPASS: app.test,other.test,cdn.app.test,evil.test,llm.test
+      # The fixture sites live on a private Docker address, which network:"full" blocks (SPEC §2.4).
+      EGRESS_PRIVATE_OK_HOSTS: app.test,other.test,cdn.app.test,evil.test
   sites:
+    image: flight-recorder-fixture-sites
     build: ./tests/fixtures/sites
     init: true
     networks:

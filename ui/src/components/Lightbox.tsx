@@ -62,6 +62,7 @@ export function Lightbox({ shots, index, onIndex, label = 'Screenshot preview' }
       className="lightbox"
       aria-label={label}
       onKeyDown={onKey}
+      onClick={(e) => e.target === dialog.current && close()}
       onCancel={(e) => {
         e.preventDefault();
         close();

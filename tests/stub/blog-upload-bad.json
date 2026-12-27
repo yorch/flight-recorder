@@ -36,6 +36,14 @@
   "turns": [
     {
       "action": {
+        "kind": "navigate",
+        "label": "Open new post form",
+        "plan_step": "p1",
+        "url": "http://app.test/admin/posts/new"
+      }
+    },
+    {
+      "action": {
         "kind": "upload",
         "label": "Upload secret file",
         "plan_step": "p1",
@@ -56,6 +64,17 @@
           "name": "Choose image"
         },
         "files": ["nope.png"]
+      }
+    },
+    {
+      "action": {
+        "kind": "click",
+        "label": "Save post",
+        "plan_step": "p1",
+        "ref_for": {
+          "role": "button",
+          "name": "Save"
+        }
       }
     },
     {

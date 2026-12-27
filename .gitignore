@@ -1,6 +1,7 @@
 node_modules/
 artifacts/
 data/
+.runner/
 ui/dist/
 coverage/
 .pi/

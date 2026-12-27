@@ -1,8 +1,8 @@
-import type { RunRow } from './api.ts';
+import type { RunRow, StatusInfo } from './api.ts';
 
 // Status merge display: the API already merges request → runner → status.json → run.json
 // into `row.status`; here we normalise to the §16.3 badge set plus fallbacks.
-export const TERMINAL = new Set(['passed', 'failed', 'unverified', 'cancelled']);
+export const TERMINAL = new Set(['passed', 'failed', 'unverified', 'cancelled', 'error']);
 export const KNOWN = new Set([
   'submitted',
   'queued',
@@ -17,6 +17,7 @@ export const KNOWN = new Set([
   'failed',
   'unverified',
   'cancelled',
+  'error',
 ]);
 
 export interface Badge {
@@ -31,14 +32,28 @@ export function badgeOf(status: string | null | undefined): Badge {
   return { text: s.replaceAll('_', ' '), cls, terminal: TERMINAL.has(s) };
 }
 
-export const badgeForRow = (row: Pick<RunRow, 'status'>): Badge => badgeOf(row.status);
+export const isTerminalRow = (row: Pick<RunRow, 'status' | 'terminal'>): boolean => row.terminal ?? badgeOf(row.status).terminal;
 
-export const isTerminalRow = (row: Pick<RunRow, 'status'>): boolean => badgeOf(row.status).terminal;
+/** One-line meaning of a status that its name does not give away (tooltips). */
+export const STATUS_HELP: Record<string, string> = {
+  unverified: 'The agent finished, but no recorded check proves every success criterion.',
+  error: 'The run ended without a result. Open it for the exit code and log.',
+  cancelled: 'Stopped before a verdict: cancelled, plan rejected, or approval timed out.',
+};
+
+export const EXIT_HELP =
+  'Process exit code: 0 passed, 1 failed, 2 internal error, 3 unverified, 4 cancelled. Anything else is an infrastructure failure.';
+
+/** The fresher of two status.json snapshots: the event stream and the poll can each fall behind the other. */
+export function newerStatus(a: StatusInfo | null, b: StatusInfo | null): StatusInfo | null {
+  if (!a || !b) return a ?? b;
+  return Date.parse(b.updated_at) > Date.parse(a.updated_at) ? b : a;
+}
 
 /** Virtual status groups usable as a status filter (stat tiles on the runs list). */
 export const STATUS_GROUPS: Record<string, { label: string; match: (cls: string) => boolean }> = {
   active: { label: 'in progress', match: (cls) => !TERMINAL.has(cls) },
-  attention: { label: 'needs attention', match: (cls) => ['failed', 'unverified', 'awaiting_approval'].includes(cls) },
+  attention: { label: 'needs attention', match: (cls) => ['failed', 'error', 'unverified', 'awaiting_approval'].includes(cls) },
 };
 
 export function matchesStatus(status: string | null | undefined, want: string): boolean {
@@ -57,23 +72,28 @@ export function durationMs(started: string | null, ended: string | null, now = D
 export function fmtDuration(started: string | null, ended: string | null, now = Date.now()): string {
   const ms = durationMs(started, ended, now);
   if (ms === null) return '—';
-  const s = ms / 1000;
-  if (s < 60) return `${s.toFixed(1)}s`;
-  const m = Math.floor(s / 60);
-  return `${m}m ${String(Math.round(s - m * 60)).padStart(2, '0')}s`;
+  // Compare against the rounded value so 59.97 s never prints as "60.0s".
+  return ms < 59_950 ? `${(ms / 1000).toFixed(1)}s` : fmtElapsed(ms / 1000);
 }
 
-export function fmtTime(iso: string | null): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? '—' : d.toISOString().slice(11, 19);
-}
+const p2 = (n: number) => String(n).padStart(2, '0');
+const parsed = (iso: string | null): Date | null => {
+  const d = new Date(iso ?? '');
+  return Number.isNaN(d.getTime()) ? null : d;
+};
 
+export const fmtClock = (d: Date): string => `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
+
+/** `YYYY-MM-DD HH:MM:SS` in the viewer's time zone (the UTC value goes in a tooltip). */
 export function fmtDateTime(iso: string | null): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? '—' : `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 19)}`;
+  const d = parsed(iso);
+  return d ? `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${fmtClock(d)}` : '—';
 }
+
+export const fmtUtc = (iso: string | null): string | undefined => {
+  const s = parsed(iso)?.toISOString();
+  return s && `${s.slice(0, 10)} ${s.slice(11, 19)} UTC`;
+};
 
 /**
  * Tone language shared by every status mark in the console: one colour per
@@ -99,6 +119,7 @@ const TONES: Record<string, Tone> = {
   unverified: 'warn',
   unclear: 'warn',
   skipped: 'warn',
+  interrupted: 'warn',
   medium: 'warn',
   running: 'live',
   starting: 'live',
@@ -114,12 +135,15 @@ export function toneOf(value: string | null | undefined): Tone {
   return TONES[v] ?? 'idle';
 }
 
-/** Elapsed seconds as `42s` / `3m 07s`. */
+/** Elapsed seconds as `42s` / `3m 07s` / `27h 01m 59s`. */
 export function fmtElapsed(s: number | null | undefined): string {
   if (s === null || s === undefined || !Number.isFinite(s)) return '—';
   const whole = Math.max(0, Math.round(s));
-  const m = Math.floor(whole / 60);
-  return m > 0 ? `${m}m ${String(whole - m * 60).padStart(2, '0')}s` : `${whole}s`;
+  const h = Math.floor(whole / 3600);
+  const m = Math.floor((whole % 3600) / 60);
+  const tail = `${p2(whole % 60)}s`;
+  if (h > 0) return `${h}h ${p2(m)}m ${tail}`;
+  return m > 0 ? `${m}m ${tail}` : `${whole}s`;
 }
 
 /** Compact counts for dense readouts: 950, 12.4k, 3.1M. */
@@ -130,6 +154,9 @@ export function fmtCount(n: number | null | undefined): string {
   if (a < 1_000_000) return `${(n / 1000).toFixed(a < 10_000 ? 1 : 0)}k`;
   return `${(n / 1_000_000).toFixed(1)}M`;
 }
+
+export const fmtBytes = (n: number): string =>
+  n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`;
 
 /** Relative age for the run roster: `now`, `45s`, `12m`, `3h`, `2d`. */
 export function fmtAgo(iso: string | null, now = Date.now()): string {

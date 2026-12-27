@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApiHandler, httpRunnerClient } from './api.ts';
+import { createApiHandler } from './api.ts';
+import { httpRunnerClient } from './runner-client.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PORT = Number(process.env.PORT ?? 7070) || 0;
@@ -13,13 +14,15 @@ const secretsDir = process.env.SECRETS_DIR ?? (fs.existsSync('/run/secrets') ? '
 const uiDist = process.env.UI_DIST ?? path.join(ROOT, 'ui', 'dist');
 const runnerUrl = process.env.RUNNER_URL ?? 'http://127.0.0.1:7071';
 
-let runnerToken = '';
-try {
-  runnerToken = fs.readFileSync(path.join(secretsDir, 'RUNNER_TOKEN'), 'utf8').trim();
-} catch {
-  console.log(`server: no RUNNER_TOKEN in ${secretsDir} — calls to the runner will fail`);
-}
-if (!runnerToken) console.log('server: empty RUNNER_TOKEN — calls to the runner will fail');
+// Read per call: the runner generates the token on its first start, which may come after ours.
+const runnerToken = (): string => {
+  try {
+    return fs.readFileSync(path.join(secretsDir, 'RUNNER_TOKEN'), 'utf8').trim();
+  } catch {
+    return '';
+  }
+};
+if (!runnerToken()) console.log(`server: no RUNNER_TOKEN in ${secretsDir} yet — calls to the runner will fail until it exists`);
 
 let actualPort = PORT;
 const extraHosts = (process.env.UI_ALLOWED_HOSTS ?? '')

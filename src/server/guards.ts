@@ -39,7 +39,28 @@ export function mutationGuard(
   return 'ok';
 }
 
-export const ARTIFACT_CSP = "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'";
+const ARTIFACT_DIRECTIVES = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'";
+export const ARTIFACT_CSP = `sandbox; ${ARTIFACT_DIRECTIVES}`;
+/**
+ * report.html alone keeps its origin: Chrome refuses to load its chapters <track> into the
+ * opaque origin of a bare `sandbox`. An origin is only useful to code, and none can run:
+ * the sandbox has no allow-scripts (nor allow-forms or allow-popups-to-escape-sandbox),
+ * and default-src 'none' denies scripts, frames and connections a second time.
+ * Never add allow-scripts here: the two together would undo the sandbox.
+ */
+export const REPORT_CSP = `sandbox allow-same-origin; ${ARTIFACT_DIRECTIVES}; base-uri 'none'; form-action 'none'`;
+
+/** CSP for an artifact, by its path under the artifacts root (`<run_id>/…`). */
+export function artifactCsp(rel: string): string {
+  return /^[^/\\]+[/\\]report\.html$/.test(rel) ? REPORT_CSP : ARTIFACT_CSP;
+}
+
+/** §16.2: the console may not be framed (its buttons act without a login) and loads only its own code. */
+export const SPA_HEADERS: Record<string, string> = {
+  'content-security-policy':
+    "default-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  'x-frame-options': 'DENY',
+};
 
 const MIME: Record<string, string> = {
   '.mp4': 'video/mp4',

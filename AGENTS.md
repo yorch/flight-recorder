@@ -25,7 +25,13 @@ To use the platform: `sh scripts/setup-test-secrets.sh`, start the runner (`bun 
 
 ### Model calls through the control plane
 
-The runner reads `./secrets/RUNNER_TOKEN` (auto-generated on first start) and drives `docker compose` via `execFile` only — no shell. Request dirs live in `./data/requests/<run_id>/` (`request.json`, `spec.json`, `assets/`, `control/`, `stub/`). The UI writes them; the runner mounts them at `/run-input` and `/control` via a generated `compose.run.yml` overlay.
+The runner reads `./secrets/RUNNER_TOKEN` (auto-generated on first start) and drives `docker compose` with `spawn` and an argument array — no shell. Request dirs live in `./data/requests/<run_id>/` (`request.json`, `spec.json`, `assets/`, `control/`, `stub/`). The UI writes them. Because the ui container can rewrite them at any time, the runner copies each request into `./.runner/<run_id>/input/`, validates and mounts only the copy (at `/run-input`; `control/` at `/control`) via a generated `compose.run.yml` overlay.
+
+- The TestSpec schema is strict: unknown keys fail the run before it starts.
+- A run that ends without `run.json` shows as `ERROR` or `CANCELLED` with `terminal: true` (SPEC §16.2). An unreachable runner alone never makes a run terminal.
+- `network: "full"` still blocks private, loopback, link-local and metadata addresses unless the spec lists the host (SPEC §2.4).
+- On Linux with a host uid other than 1000, start the console with `UI_UID=$(id -u) UI_GID=$(id -g)`.
+- Environment variables are listed in SPEC §10.
 
 ### Exposing the console through a tunnel
 
@@ -41,11 +47,15 @@ Host notes for a Linux box: the runner has to bind the bridge gateway (§16.1), 
 SPEC.md                  source of truth (§13 spike evidence, §14 quality gates, §15–16 next features)
 AGENTS.md / README.md    session context / human quick start
 .github/workflows/       CI: ci.yml (fast gates) + acceptance.yml (Docker suite, live smoke)
-package.json + bun.lock  workspace root (ui is the one workspace member); bun is the toolchain
+package.json + bun.lock  workspace root (members: ui, site); bun is the toolchain
 Justfile                 task recipes for humans; each one wraps a package.json script or compose call
+SECURITY.md              trust boundaries and private vulnerability reporting
 bunfig.toml              bun test config: coverage excludes (the aggregate gate is in scripts/)
 scripts/coverage.ts      lcov parsing + expected-source inventory (unit-tested)
 scripts/coverage-gate.ts SPEC §14 CLI: aggregate floors + complete-report check
+scripts/ui-gate.ts       authenticating proxy for tunnels (+ access-jwt.ts, Cloudflare Access)
+scripts/setup-test-secrets.sh  fixture login credentials; keeps existing files unless --force
+scripts/site/ + site/    documentation site generated from README, SPEC and ARCHITECTURE (SPEC §14.1)
 docs/ARCHITECTURE.md     structure reassessment: what lives where, what should move next
 docker/browser/          Ubuntu 26.04 + Xvfb + Openbox + Chrome kiosk (sandbox ON via seccomp_profile.json)
 docker/proxy/            Squid 7 egress proxy; gen-squid-conf builds squid.conf from the TestSpec
@@ -60,21 +70,30 @@ src/                     orchestrator (runs inside the container)
   config.ts              TestSpec zod + allowlist validation
   secrets.ts             secret loading, origin/input-type binding, redact()
   egress.ts              Squid access-log parsing
+  network.ts             browser request/response log
+  reserved-secrets.ts    platform key names a run may never use
+  bounded-regex.ts       regex test with a time limit (model-written patterns, page-controlled input)
+  host-port.ts           host:port parsing (runner bind)
+  http-util.ts           HTTP helpers shared by runner and server
   events.ts              timeline schema
   geometry.ts
   agent/                 actions (zod + wire schema + agentWireSchema), loop (incl. finish nudge),
                          prompt.ts + plan-prompts.ts (LEAD-AUTHORED — do not reword without review),
-                         planner, evaluator, verdict, budget, coords, model factory, plan.ts
-  agent/providers/       anthropic.ts, openai.ts (raw fetch, retries in http.ts), stub.ts
-  postprocess/           timemap, zoom, chapters, duration, render, cli
+                         planner (+ evaluator), verdict, budget, coords, model factory, plan.ts,
+                         abort.ts (cancel/timeouts), mask.ts (observation redaction), expect.ts (spec.expect)
+  agent/providers/       anthropic.ts, openai.ts (raw fetch, retries in http.ts), stub.ts, client.ts (shared base)
+  postprocess/           timemap, zoom, chapters, duration, render, eventlog, params, cli
   report/                report.json/md/html (escapeHtml everywhere)
-  runner/                host daemon: token, request validation, manager (queue, execFile compose), http
-  server/                control-plane API: guards (Host/Origin/CT), form, multipart, api
+  runner/                host daemon: token, request validation, manager (queue), docker (spawn, no shell),
+                         state (private state dir, log redaction), http
+  server/                control-plane API: api (routes only), run-store, runner-client, sse, static, files,
+                         form, multipart, progress, guards (Host/Origin/CT)
 ui/                      React + Vite SPA (workspace member, vitest tests)
 docker/ui/               ui image (multi-stage: vite build → node runtime)
 docker/e2e/              Playwright driver image for criterion 29
 docker-compose.ui.yml    separate always-on ui project (127.0.0.1:7070)
 data/                    gitignored: request dirs (requests/<run_id>/{request.json,spec.json,assets/,control/,stub/})
+.runner/                 gitignored: runner's private state (RUNNER_STATE_DIR), never mounted into ui
 scripts/run-test.sh      one run: compose up -d, docker wait, always down -v
 tests/unit/              bun:test unit tests (pure modules)
 tests/acceptance/        run.ts (criteria 1–29, 31–32; 29/32 = Playwright e2e of the real UI), overlays, tools/
@@ -92,7 +111,7 @@ artifacts/               gitignored run outputs
 | Task runner | `just --list`; recipes wrap the commands below (`just check`, `just up`, `just run`, `just acceptance`, `just doctor`). Add no behaviour of their own. |
 | All fast gates | `bun run check` (Biome with warnings as errors, `tsc` 7, `bun test` + aggregate coverage gate ≥90/90, shellcheck, hadolint) |
 | Acceptance suite (~21 min, needs Docker) | `bun run test:acceptance` (filter with `-- --only 5,7` or `-- --skip 29,32`; unknown ids exit 1). Writes `artifacts/acceptance-<ts>/report.{json,md}`. |
-| Fixture test credentials | `sh scripts/setup-test-secrets.sh` (writes `secrets/TEST_USER_EMAIL` and `secrets/TEST_USER_PASSWORD`) |
+| Fixture test credentials | `sh scripts/setup-test-secrets.sh` (writes `secrets/TEST_USER_EMAIL` and `secrets/TEST_USER_PASSWORD`; existing files are kept unless `--force`) |
 | One stub run against fixtures | `COMPOSE_OVERLAYS=tests/acceptance/compose.fixtures.yml scripts/run-test.sh specs/login.json stub//tests/stub/login.json` |
 | Live smoke | `COMPOSE_OVERLAYS=tests/acceptance/compose.fixtures.yml scripts/run-test.sh specs/login.json anthropic/claude-opus-5-5` |
 | CI workflows (GitHub Actions) | `.github/workflows/ci.yml` (fast gates on every PR and on pushes to `main`) and `.github/workflows/acceptance.yml` (nightly, `workflow_dispatch`, or PR label `run-acceptance`). Same commands as above; see SPEC §14.1. |
@@ -100,8 +119,8 @@ artifacts/               gitignored run outputs
 
 ## Environment Facts (This Machine)
 
-- macOS arm64, Docker Desktop 29.9 / Compose v5.6, host Node 24.20. Native TypeScript stripping works on the host for scripts; containers run Node 26 LTS.
-- The proxy container has direct internet egress here, so `UPSTREAM_PROXY` is optional. With it, use `http.docker.internal:3128` plus `UPSTREAM_BYPASS` for the fixture hosts (the fixtures overlay sets this).
+- macOS arm64, Docker Desktop 29.9 / Compose v5.6. The host runtime is Node 26 (`engines` in package.json), as in the containers and CI.
+- The proxy container has direct internet egress here, so `UPSTREAM_PROXY` is optional. With it, use `http.docker.internal:3128` plus `UPSTREAM_BYPASS` for the fixture hosts (the fixtures overlay sets this, and `EGRESS_PRIVATE_OK_HOSTS` so that `network: "full"` can reach them).
 - **Never print, cat or log `./secrets/*` contents.** Grep artifacts for key values only to report hit counts.
 
 ## Conventions
@@ -125,6 +144,13 @@ artifacts/               gitignored run outputs
 - Playwright's profile verbatim lacks the syscalls modern `runc` needs (`openat2`, `clone3`, `close_range`, `faccessat2`, `mount_setattr`, …). On a Linux host with runc ≥ 1.5 and kernel ≥ 6.x the browser container dies before exec with `SIGSEGV` in `runc` init (`libpathrs`), and the orchestrator then fails with `bind-mount /proc/<pid>/ns/net -> /var/run/docker/netns/…: no such file or directory`. `docker/browser/seccomp_profile.json` is therefore Playwright's profile plus an appended block of the syscalls current Docker's default allows — all of them stock Docker permissions, not new capabilities.
 - Reproduce a profile problem without the suite: `docker run --rm --security-opt seccomp=./docker/browser/seccomp_profile.json alpine sh -c true`.
 - WebGL is `null` under `--disable-gpu`. `CHROME_WEBGL=1` needs `--use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist --disable-gpu-sandbox`.
+
+**Playwright and ffmpeg**
+
+- An open JS dialog blocks most Playwright calls indefinitely. Run page work through `session.guard()`, which rejects on a dialog, a cancel or a time limit.
+- Playwright emits `page` for a popup after its first navigation has committed, so `framenavigated` misses it; check `page.url()` when adopting the page.
+- `page.ariaSnapshot()` includes the values of password fields. Observations go through `maskObservation()`.
+- ffmpeg's expression parser caps tree depth at 100: a flat `a+b+…` filter expression fails on long runs. Use `sumExpr()`.
 
 **Squid**
 

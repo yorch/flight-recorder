@@ -3,16 +3,19 @@ import * as z from 'zod';
 const stepId = z.string().regex(/^p\d+$/);
 const criterionId = z.string().regex(/^c\d+$/);
 
+/** Mirrored by the console's plan editor (ui/src/lib/planEdit.ts). */
+export const PLAN_LIMITS = { titleChars: 80, steps: 30, criteria: 15 } as const;
+
 export const PlanSchema = z.strictObject({
-  title: z.string().min(1).max(80),
+  title: z.string().min(1).max(PLAN_LIMITS.titleChars),
   steps: z
     .array(z.strictObject({ id: stepId, intent: z.string().min(1), expected: z.string().min(1) }))
     .min(1)
-    .max(30),
+    .max(PLAN_LIMITS.steps),
   criteria: z
     .array(z.strictObject({ id: criterionId, description: z.string().min(1) }))
     .min(1)
-    .max(15),
+    .max(PLAN_LIMITS.criteria),
 });
 export type Plan = z.infer<typeof PlanSchema>;
 

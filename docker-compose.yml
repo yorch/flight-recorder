@@ -8,6 +8,7 @@ networks:
 
 services:
   proxy:
+    image: flight-recorder-proxy # one name for every compose project: runs share the images
     build: ./docker/proxy
     init: true
     cap_drop: [ALL]
@@ -25,6 +26,7 @@ services:
       UPSTREAM_BYPASS: ${UPSTREAM_BYPASS:-}
 
   browser:
+    image: flight-recorder-browser
     build: ./docker/browser
     init: true
     ipc: shareable
@@ -55,6 +57,7 @@ services:
       start_period: 5s
 
   orchestrator:
+    image: flight-recorder-orchestrator
     build: .
     init: true
     network_mode: "service:browser"

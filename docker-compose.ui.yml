@@ -8,6 +8,9 @@ services:
       context: .
       dockerfile: docker/ui/Dockerfile
     init: true
+    # The ui shares ./data and ./secrets with the host runner: on a Linux host
+    # whose user is not uid 1000, set UI_UID/UI_GID to `id -u`/`id -g`.
+    user: "${UI_UID:-1000}:${UI_GID:-1000}"
     restart: unless-stopped
     ports:
       - "127.0.0.1:7070:7070" # localhost only (§16.2 security model)

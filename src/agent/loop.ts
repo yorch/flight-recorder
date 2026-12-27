@@ -1,17 +1,29 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Locator, Page } from 'playwright-core';
 import type { TestSpec } from '../config.ts';
 import type { EventLog, Size, Status } from '../events.ts';
 import type { InteractionEngine } from '../interaction.ts';
 import { AssertionFailure } from '../interaction.ts';
-import { redact, resolvePlaceholders } from '../secrets.ts';
-import type { Session } from '../session.ts';
+import {
+  expandForCheck,
+  expandForUrlCheck,
+  literalSecretIn,
+  redact,
+  redactDeep,
+  resolvePlaceholders,
+  SecretBindingError,
+} from '../secrets.ts';
+import { DialogOpened, type Session } from '../session.ts';
+import { RunCancelled, raceAbort } from './abort.ts';
 import { type AgentAction, AgentTurn, agentWireSchema, normalizeEnums } from './actions.ts';
-import type { Budget } from './budget.ts';
-import type { ModelClient, NextInput, Observation, StepRecord } from './contract.ts';
+import { type Budget, BudgetExceeded } from './budget.ts';
+import type { AssertionRecord, ModelClient, NextInput, Observation, StepRecord } from './contract.ts';
 import { imageToScreen } from './coords.ts';
+import { maskObservation } from './mask.ts';
 import type { Plan } from './plan.ts';
+import { provesCriterion } from './verdict.ts';
 
 const MAX_CONSECUTIVE_FAILURES = 3;
 const HISTORY_WINDOW = 12;
@@ -19,15 +31,15 @@ const MAX_FINISH_NUDGES = 2;
 
 /**
  * §15.3 finish nudge: done:PASSED is not accepted while a criterion lacks a PASSED
- * harness assertion naming it. At most MAX_FINISH_NUDGES reminders; a third
- * done:PASSED with gaps is accepted and the run ends UNVERIFIED (§15.5).
+ * deterministic assertion naming it (assert_visual does not count, §6.4). At most
+ * MAX_FINISH_NUDGES reminders; a third done:PASSED with gaps is accepted and the run ends UNVERIFIED (§15.5).
  */
 export function finishNudge(
   criteria: { id: string; description: string }[],
-  assertions: { criterion: string | null; passed: boolean }[],
+  assertions: Pick<AssertionRecord, 'criterion' | 'passed' | 'kind'>[],
   nudges: number,
 ): { decision: 'nudge' | 'accept'; unproven: { id: string; description: string }[] } {
-  const proven = new Set(assertions.filter((a) => a.passed).map((a) => a.criterion));
+  const proven = new Set(assertions.filter(provesCriterion).map((a) => a.criterion));
   const unproven = criteria.filter((c) => !proven.has(c.id));
   return { decision: unproven.length > 0 && nudges < MAX_FINISH_NUDGES ? 'nudge' : 'accept', unproven };
 }
@@ -45,11 +57,13 @@ export interface AgentContext {
   planStatus?: Record<string, string>;
   /** Directory holding declared upload assets (resolved names map to files here). */
   assetsDir?: string;
-  /** Returns true when the control plane asked to cancel (checked before each step). */
-  cancelled?: () => boolean;
+  /** Interrupts whatever is in flight, with RunCancelled or BudgetExceeded as its reason. The engine must have the same one. */
+  signal: AbortSignal;
   /** Verdict/evaluator bookkeeping, filled in by runAgent. */
-  assertions: { step_id: string; label: string; criterion: string | null; passed: boolean }[];
+  assertions: AssertionRecord[];
   stepDones: { plan_step: string; status: Status }[];
+  /** plan step id -> notes of its latest step_done, for the report. */
+  stepNotes: Record<string, string>;
   /** plan step id -> last observation screenshot path (relative), for the evaluator. */
   stepShots: Map<string, string>;
 }
@@ -60,6 +74,7 @@ export interface AgentOutcome {
   assertionFailed?: boolean;
   steps?: number;
   cancelled?: boolean;
+  budgetExceeded?: boolean;
 }
 
 /** Resizes a PNG buffer via ffmpeg (stdin/stdout) when the model needs a different size. */
@@ -89,7 +104,7 @@ export async function resizePng(png: Buffer, to: Size): Promise<Buffer> {
 /**
  * Stub-only feature: a script turn may carry `"ref_for": {"role": "...", "name": "..."}`
  * instead of `ref`; the loop resolves it to the ref of the matching aria-snapshot line
- * (`- <role> "<name>" ... [ref=eN]`). Returns the rewritten raw action object.
+ * (`- <role> "<name>" ... [ref=eN] ...`). Returns the rewritten raw action object.
  */
 export function resolveRefFor(raw: unknown, ariaSnapshot: string | undefined): unknown {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
@@ -100,9 +115,11 @@ export function resolveRefFor(raw: unknown, ariaSnapshot: string | undefined): u
   delete out.ref_for;
   if (ariaSnapshot) {
     for (const line of ariaSnapshot.split('\n')) {
-      const m = /^-\s+(\S+)\s+"([^"]+)"(?:.*)\[ref=([a-z0-9]+)\]\s*$/.exec(line.trim());
-      if (m && m[1] === refFor.role && m[2] === refFor.name) {
-        out.ref = m[3];
+      // Attributes may follow the ref, then `:` (children) or `: text`; a key with `: ` in its name is single-quoted.
+      const m = /^- '?([a-z]+) ("(?:[^"\\]|\\.)*")((?: \[[^\]]*\])+)/.exec(line.trim());
+      const ref = m && /\[ref=(\w+)\]/.exec(m[3]);
+      if (ref && m[1] === refFor.role && m[2] === JSON.stringify(refFor.name)) {
+        out.ref = ref[1];
         return out;
       }
     }
@@ -111,33 +128,66 @@ export function resolveRefFor(raw: unknown, ariaSnapshot: string | undefined): u
   return out;
 }
 
-async function observe(ctx: AgentContext, stepId: string): Promise<Observation> {
-  const page = ctx.session.page;
-  const obs: Observation = { step_id: stepId, url: page.url(), title: await page.title().catch(() => '') };
-  const dialog = ctx.session.dialog;
+const OBSERVE_ATTEMPTS = 4;
+const OBSERVE_CALL_MS = 30_000;
+
+/** Values of the page's password fields, all frames and open shadow roots, so that maskObservation can hide them. */
+async function passwordValues(page: Page): Promise<string[]> {
+  const perFrame = page.frames().map((f) =>
+    f
+      .locator('input[type=password]')
+      .evaluateAll((els) => els.map((e) => (e as HTMLInputElement).value))
+      .catch((err) => {
+        if (f.isDetached()) return [];
+        throw err; // unknown values: the snapshot must not be used
+      }),
+  );
+  return (await Promise.all(perFrame)).flat();
+}
+
+async function observeOnce(ctx: AgentContext, stepId: string): Promise<Observation> {
+  const { session, signal } = ctx;
+  const { page, dialog } = session;
+  const obs: Observation = { step_id: stepId, url: page.url(), title: '' };
   if (dialog) {
     obs.dialog = {
       type: dialog.type() as 'alert' | 'confirm' | 'prompt',
       message: dialog.message(),
       default_value: dialog.defaultValue(),
     };
-    return obs; // while a dialog is open: no screenshot, no snapshot
+    return maskObservation(obs); // while a dialog is open the page is blocked: no title, screenshot or snapshot
   }
+  const optional = <T>(work: () => Promise<T>, ms: number) =>
+    session.guard(work, { ms, signal }).catch((err) => {
+      if (err instanceof DialogOpened || signal.aborted) throw err;
+      return undefined;
+    });
+  obs.title = (await optional(() => page.title(), 5_000)) ?? '';
   const imageSize = ctx.model.imageSize(ctx.screen);
-  const shot = await page.screenshot().catch(async (err) => {
-    await new Promise((r) => setTimeout(r, 300)); // transient: page mid-navigation
-    try {
-      return await page.screenshot();
-    } catch {
-      throw err;
-    }
-  });
+  const shot = await session.guard(() => page.screenshot(), { ms: OBSERVE_CALL_MS, signal });
   const png = imageSize.width === ctx.screen.width && imageSize.height === ctx.screen.height ? shot : await resizePng(shot, imageSize);
   obs.screenshot = { png, width: imageSize.width, height: imageSize.height };
+  const snapshot = await optional(async () => {
+    const aria = await page.ariaSnapshot({ mode: 'ai' });
+    return { aria, passwords: await passwordValues(page) };
+  }, OBSERVE_CALL_MS);
+  obs.aria_snapshot = snapshot?.aria;
   fs.mkdirSync(path.join(ctx.runDir, 'screenshots'), { recursive: true });
   fs.writeFileSync(path.join(ctx.runDir, 'screenshots', `${stepId}.png`), png);
-  obs.aria_snapshot = await page.ariaSnapshot({ mode: 'ai' }).catch(() => undefined);
-  return obs;
+  return maskObservation(obs, snapshot?.passwords);
+}
+
+/** Observes the page (redacted, §2.6), starting over when a dialog opens, the active page changes or a navigation gets in the way. */
+async function observe(ctx: AgentContext, stepId: string): Promise<Observation> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await observeOnce(ctx, stepId);
+    } catch (err) {
+      ctx.signal.throwIfAborted();
+      if (attempt >= OBSERVE_ATTEMPTS) throw err;
+      if (!(err instanceof DialogOpened)) await new Promise((r) => setTimeout(r, 300));
+    }
+  }
 }
 
 function assetPaths(ctx: AgentContext, files: string[]): string[] {
@@ -156,6 +206,12 @@ function assetPaths(ctx: AgentContext, files: string[]): string[] {
   });
 }
 
+/** A secret may only be entered through its placeholder, which is what enforces its binding (§6.5). */
+function refuseLiteralSecret(text: string | null): void {
+  const name = text && literalSecretIn(text);
+  if (name) throw new SecretBindingError(`text contains the value of secret ${name}; use {{secret:${name}}} instead`);
+}
+
 async function execute(ctx: AgentContext, stepId: string, action: AgentAction): Promise<void> {
   const { engine, spec, screen, model } = ctx;
   const imageSize = model.imageSize(screen);
@@ -169,9 +225,9 @@ async function execute(ctx: AgentContext, stepId: string, action: AgentAction): 
     case 'click_at':
       return engine.clickAt(stepId, action.label, imageToScreen({ x: action.x, y: action.y }, imageSize, screen), ps);
     case 'type': {
-      const hasSecret = /\{\{secret:[A-Za-z0-9_]+\}\}/.test(action.text);
-      const resolve = hasSecret
-        ? async (el: Parameters<typeof resolvePlaceholders>[2] extends never ? never : import('playwright-core').Locator) =>
+      refuseLiteralSecret(action.text);
+      const resolve = /\{\{secret:[A-Za-z0-9_]+\}\}/.test(action.text)
+        ? async (el: Locator) =>
             resolvePlaceholders(
               action.text,
               spec,
@@ -185,19 +241,21 @@ async function execute(ctx: AgentContext, stepId: string, action: AgentAction): 
     case 'scroll':
       return engine.scroll(stepId, action.label, imageToScreen({ x: action.x, y: action.y }, imageSize, screen), action.dy, ps);
     case 'dialog':
+      refuseLiteralSecret(action.prompt_text);
       return engine.respondToDialog(stepId, action.label, action.accept, action.prompt_text ?? undefined, ps);
     case 'assert_visible':
-      return engine.assertVisible(stepId, action.label, action.role, action.name, 5_000, ps);
+      return engine.assertVisible(stepId, action.label, action.role, expandForCheck(action.name), 5_000, ps);
     case 'assert_text':
-      return engine.assertText(stepId, action.label, action.role, action.name, action.contains, 5_000, ps);
+      return engine.assertText(stepId, action.label, action.role, expandForCheck(action.name), expandForCheck(action.contains), 5_000, ps);
     case 'assert_url':
-      return engine.assertUrl(stepId, action.label, action.matches, ps);
+      return engine.assertUrl(stepId, action.label, expandForUrlCheck(action.matches), ps);
     case 'assert_visual':
       return engine.recordVerdict(stepId, action.label, action.verdict, action.reasoning, ps);
     case 'step_done':
       if (!action.plan_step) throw new Error('step_done requires plan_step');
       await engine.stepDone(stepId, action.label, action.plan_step, action.status, action.notes);
       if (ctx.planStatus) ctx.planStatus[action.plan_step] = action.status;
+      ctx.stepNotes[action.plan_step] = redact(action.notes);
       ctx.stepDones.push({ plan_step: action.plan_step, status: action.status });
       return;
     case 'upload':
@@ -208,11 +266,12 @@ async function execute(ctx: AgentContext, stepId: string, action: AgentAction): 
 }
 
 export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
-  const { log, model, spec, budget } = ctx;
+  const { log, model, spec, budget, signal } = ctx;
   const history: StepRecord[] = [];
   let failures = 0;
   let finishNudges = 0;
   let currentPlanStep: string | null = null;
+  let steps = 0;
   fs.mkdirSync(path.join(ctx.runDir, 'agent'), { recursive: true });
   const transcript = fs.createWriteStream(path.join(ctx.runDir, 'agent', 'transcript.jsonl'), { flags: 'wx' });
 
@@ -220,19 +279,21 @@ export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
     for (let n = 1; n <= (spec.max_steps ?? 40); n++) {
       budget.check(); // throws BudgetExceeded (wall clock, tokens)
       if (ctx.session.violation) throw new Error(`Session violation: ${ctx.session.violation}`);
-      if (ctx.cancelled?.()) return { claimed: 'FAILED', summary: 'Run cancelled', cancelled: true, steps: n - 1 };
+      signal.throwIfAborted();
+      steps = n;
       const stepId = `s${String(n).padStart(4, '0')}`;
       log.emit({ type: 'THINKING_START', step_id: stepId });
       const started = Date.now();
       const observation = await observe(ctx, stepId);
-      const reply = await model.next({
+      const input: NextInput = {
         spec,
         observation,
         history: history.slice(-HISTORY_WINDOW),
         schema: agentWireSchema(ctx.plan),
         plan: ctx.plan,
         planStatus: ctx.planStatus,
-      } satisfies NextInput);
+      };
+      const reply = await raceAbort(model.next(input, { signal }), signal);
       budget.addTokens(reply.usage);
       transcript.write(
         `${JSON.stringify({
@@ -241,13 +302,14 @@ export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
           latency_ms: Date.now() - started,
           usage: reply.usage,
           observation: {
-            url: redact(observation.url),
-            title: redact(observation.title),
+            url: observation.url,
+            title: observation.title,
             screenshot: observation.screenshot ? `screenshots/${stepId}.png` : null,
             screenshot_size: observation.screenshot ? { width: observation.screenshot.width, height: observation.screenshot.height } : null,
             dialog: observation.dialog ?? null,
           },
-          raw: JSON.parse(redact(JSON.stringify(reply.raw))),
+          raw: redactDeep(reply.raw),
+          ...(reply.error && { error: redact(reply.error) }),
         })}\n`,
       );
       const normalized = normalizeEnums(reply.raw);
@@ -271,9 +333,10 @@ export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
       }
       const parsed = AgentTurn.safeParse(rewired);
       log.emit({ type: 'THINKING_END', step_id: stepId });
+      budget.check(); // the turn that crosses a limit does not count, not even a done
 
       if (!parsed.success) {
-        history.push({ step_id: stepId, result: 'FAILED', error: `Invalid action: ${parsed.error.message}` });
+        history.push({ step_id: stepId, result: 'FAILED', error: redact(`Invalid action: ${reply.error ?? parsed.error.message}`) });
         if (++failures >= MAX_CONSECUTIVE_FAILURES) return { claimed: 'FAILED', summary: 'Agent produced invalid actions', steps: n };
         continue;
       }
@@ -305,22 +368,23 @@ export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
       const ps = 'plan_step' in action ? action.plan_step : null;
       if (ps) currentPlanStep = ps;
       if (currentPlanStep && observation.screenshot) ctx.stepShots.set(currentPlanStep, `screenshots/${stepId}.png`);
-      const assertion = action.kind.startsWith('assert_')
-        ? { step_id: stepId, label: action.label, criterion: 'criterion' in action ? action.criterion : null, passed: false }
-        : null;
+      const record = (passed: boolean) => {
+        if (!('criterion' in action)) return;
+        const kind = action.kind.slice('assert_'.length) as AssertionRecord['kind'];
+        ctx.assertions.push({ step_id: stepId, label: action.label, criterion: action.criterion, passed, kind });
+      };
 
       try {
         await execute(ctx, stepId, action);
-        if (assertion) {
-          assertion.passed = true;
-          ctx.assertions.push(assertion);
-        }
+        record(true);
         history.push({ step_id: stepId, action, result: 'PASSED' });
         failures = 0;
       } catch (err) {
-        if (assertion) ctx.assertions.push(assertion);
+        signal.throwIfAborted();
+        // Only a check that ran and failed fails the run; an unusable one goes back to the agent.
         if (err instanceof AssertionFailure) {
-          return { claimed: 'FAILED', summary: `${action.label}: ${err.message}`, assertionFailed: true, steps: n };
+          record(false);
+          return { claimed: 'FAILED', summary: redact(`${action.label}: ${err.message}`), assertionFailed: true, steps: n };
         }
         history.push({ step_id: stepId, action, result: 'FAILED', error: redact(String(err)) });
         if (++failures >= MAX_CONSECUTIVE_FAILURES) {
@@ -329,6 +393,15 @@ export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
       }
     }
     return { claimed: 'FAILED', summary: 'Step budget exhausted', steps: spec.max_steps ?? 40 };
+  } catch (err) {
+    if (!(err instanceof RunCancelled || err instanceof BudgetExceeded)) throw err;
+    return {
+      claimed: 'FAILED',
+      summary: err.message,
+      cancelled: err instanceof RunCancelled,
+      budgetExceeded: err instanceof BudgetExceeded,
+      steps,
+    };
   } finally {
     await new Promise<void>((resolve) => transcript.end(resolve));
   }

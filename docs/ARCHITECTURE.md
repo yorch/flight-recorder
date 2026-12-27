@@ -8,7 +8,7 @@ structure was reassessed when the toolchain moved from npm to bun.
 
 | Job | Tool | Why |
 |---|---|---|
-| Dependencies | **bun 1.4.1**, single workspace lock (`bun.lock`) | One lock for `flight-recorder` + `ui`; install is ~1.5 s locally and in CI. |
+| Dependencies | **bun 1.4.1**, single workspace lock (`bun.lock`) | One lock for `flight-recorder`, `ui` and `site`. |
 | Unit tests | **`bun test`** (`bun:test` + `node:assert`) | Faster than `node --test`, same assertions; the per-test retry timeout is explicit. |
 | Coverage floors | `scripts/coverage-gate.ts` over the lcov report | Bun's `coverageThreshold` is per-file and bun has no branch metric; SPEC §14's floors are aggregate (lines ≥90 %, functions ≥90 %). |
 | Runtime (orchestrator, runner, server, acceptance driver, e2e scripts) | **Node 26** | SPEC §2.3 relies on Node's type stripping and `NODE_USE_ENV_PROXY`; the container images stay `node:26-trixie-slim` with bun copied in only to install. |
@@ -21,27 +21,30 @@ lints, type-checks or runs unit tests is bun.
 ## Current inventory
 
 ```text
-src/                 11 files at the top level + 5 subdirs
-  main.ts config.ts secrets.ts events.ts geometry.ts      run lifecycle + inputs
+src/                 top-level files + 5 subdirs
+  main.ts config.ts secrets.ts reserved-secrets.ts         run lifecycle + inputs
+  events.ts geometry.ts egress.ts
   session.ts recorder.ts cursor.ts interaction.ts          browser control + recording
-  agent/                                                 planner, loop, actions, verdict, providers
-  postprocess/                                           timemap, zoom, chapters, render, cli
-  report/                                                report.json/md/html
-  runner/                                                host daemon (queue, compose)
-  server/                                                control-plane HTTP API
-  network.ts                                             request/response log
+  network.ts                                               request/response log
+  bounded-regex.ts host-port.ts http-util.ts               small shared helpers
+  agent/                                                   planner/evaluator, loop, actions, verdict, providers
+  postprocess/                                             timemap, zoom, chapters, render, cli
+  report/                                                  report.json/md/html
+  runner/                                                  host daemon (queue, docker, private state)
+  server/                                                  control-plane HTTP API (routes, run store, SSE, static)
 ui/                  React + Vite console (workspace package)
 site/                Astro + Starlight docs site (workspace package; published to Pages)
 tests/
-  unit/              17 bun:test files
-  acceptance/        run.ts driver, criteria 1-32, overlays, tools/ run inside e2e image
+  unit/              bun:test files
+  acceptance/        run.ts driver for the SPEC criteria, overlays, tools/ run inside containers
   fixtures/sites/    the fake internet (own container + ground-truth request log)
   specs/ stub/       TestSpecs and stub-model scripts used by the suite
 docker/              browser/ proxy/ ui/ e2e/   (each its own image; e2e uses the repo root as context)
-scripts/             run-test.sh, setup-test-secrets.sh, coverage.ts + coverage-gate.ts (the coverage gate)
+scripts/             run-test.sh, setup-test-secrets.sh, coverage.ts + coverage-gate.ts (the coverage gate),
+                     ui-gate.ts + access-jwt.ts (authenticating front for tunnels)
 scripts/site/        docs importer (docs.ts, unit-tested) + two CLIs: build-docs.ts, check-links.ts
 spike/               architecture evidence (§13), including ~12 MB of committed video
-data/ artifacts/ secrets/   runtime state, gitignored
+data/ .runner/ artifacts/ secrets/   runtime state, gitignored
 ```
 
 ## Findings, in priority order
@@ -50,7 +53,7 @@ data/ artifacts/ secrets/   runtime state, gitignored
 
 The top level mixes **harness mechanics** (`session`, `recorder`, `cursor`,
 `interaction`, `events`, `geometry`, `network`), **run lifecycle** (`main`,
-`config`, `secrets`), and **control plane** (`runner`, `server`). A reader cannot
+`config`, `secrets`, `reserved-secrets`), and **control plane** (`runner`, `server`). A reader cannot
 tell from the root listing which files belong to the same subsystem, and the
 control-plane/daemon boundary that §16 draws explicitly is invisible.
 
@@ -59,10 +62,11 @@ the same change):
 
 | From | To |
 |---|---|
-| `src/{main,config,secrets,events,geometry,network}.ts` | `src/harness/` |
+| `src/{main,config,secrets,reserved-secrets,events,geometry,egress,network,bounded-regex}.ts` | `src/harness/` |
 | `src/{session,recorder,cursor,interaction}.ts` | `src/harness/browser/` |
 | `src/runner/**` | `src/control/runner/**` |
 | `src/server/**` | `src/control/server/**` |
+| `src/{host-port,http-util}.ts` | `src/control/` |
 | `src/agent/**`, `src/postprocess/**`, `src/report/**` | unchanged |
 
 Risk: mechanical but wide — `Dockerfile`, both compose files, `tests/**`, the
@@ -101,13 +105,10 @@ referenced throughout SPEC §15/§16 and set as `DATA_DIR`/`ARTIFACTS_DIR`/
 a spec-wide rename. Left alone deliberately; `.dockerignore` now keeps them out
 of build contexts, which was the actual cost.
 
-### 5. No `docs/`, no `.dockerignore`, no `SECURITY.md` (partly fixed here)
+### 5. No `CONTRIBUTING.md` (low priority)
 
-`.dockerignore` landed with the bun change (build contexts no longer ship
-`node_modules`, `artifacts`, `secrets`, `spike`). Still missing: a
-`SECURITY.md` (the control plane is localhost-only by design and should say so
-alongside the disclosure path), and a `CONTRIBUTING.md` pointer to `AGENTS.md`
-and `SPEC.md` once the repo is public.
+`.dockerignore` and `SECURITY.md` exist. Still missing before the repo takes
+outside contributors: a `CONTRIBUTING.md` pointing to `AGENTS.md` and `SPEC.md`.
 
 ### 6. Three "ui"s, one console (recommended: document, do not rename)
 
@@ -121,8 +122,8 @@ document and the `AGENTS.md` layout table are the map.
 three — the orchestrator (`Dockerfile`), the control plane (`docker/ui/`) and the
 e2e driver (`docker/e2e/`) — all build from the repository root, which is why the
 single root `.dockerignore` governs them. The orchestrator and control-plane
-stages copy the workspace manifests they need (`package.json`, `bun.lock`,
-`ui/package.json`); the e2e stage writes its own one-line manifest and copies
+stages copy the workspace manifests (`package.json`, `bun.lock`,
+`ui/package.json`, `site/package.json`); the e2e stage writes its own one-line manifest and copies
 `tests/acceptance/tools/`. If the Playwright driver moves to
 `tests/e2e/`, revisit whether the e2e image can get its own context.
 
@@ -142,5 +143,5 @@ document.
 
 Proposed, in order of value/risk ratio: (1) media out of `spike/`, (2) fixture
 data under `tests/fixtures/`, (3) `src/` subsystem regrouping with a
-behaviour-free change, (4) `SECURITY.md` + `CONTRIBUTING.md` before the first
-external contributor.
+behaviour-free change, (4) `CONTRIBUTING.md` before the first external
+contributor.

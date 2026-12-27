@@ -1,8 +1,19 @@
 #!/bin/sh
-# Writes the fixture test secrets into ./secrets/ (gitignored). Never touches
-# ANTHROPIC_API_KEY / OPENAI_API_KEY files.
+# Writes the fixture test secrets into ./secrets/ (gitignored). Existing files are
+# kept unless --force is given; ANTHROPIC_API_KEY / OPENAI_API_KEY are never touched.
 set -eu
+FORCE=${1:-}
+case "$FORCE" in '' | --force) ;; *) echo "usage: setup-test-secrets.sh [--force]" >&2; exit 2 ;; esac
+
+put() { # $1 = name, $2 = value
+  if [ -s "secrets/$1" ] && [ -z "$FORCE" ]; then
+    echo "kept existing secrets/$1 (--force replaces it with the fixture value)"
+  else
+    printf '%s' "$2" > "secrets/$1"
+    echo "wrote secrets/$1"
+  fi
+}
+
 mkdir -p secrets
-printf 'agent@example.test' > secrets/TEST_USER_EMAIL
-printf 's3cret-test-pw' > secrets/TEST_USER_PASSWORD
-echo "wrote secrets/TEST_USER_EMAIL and secrets/TEST_USER_PASSWORD"
+put TEST_USER_EMAIL 'agent@example.test'
+put TEST_USER_PASSWORD 's3cret-test-pw'

@@ -11,7 +11,8 @@ describe('hash router', () => {
     expect(parseHash('#/new')).toEqual({ name: 'new' });
     expect(parseHash('#/run/20261030-120000-aaaa')).toEqual({ name: 'run', id: '20261030-120000-aaaa' });
     expect(parseHash('#/run/20261030-120000-aaaa?net.f.method=GET')).toEqual({ name: 'run', id: '20261030-120000-aaaa' });
-    expect(parseHash('#/run/../../etc')).toEqual({ name: 'list' });
+    expect(parseHash('#/run/../../etc')).toEqual({ name: 'notfound' });
+    expect(parseHash('#/nope')).toEqual({ name: 'notfound' });
   });
   it('splits and builds hashes', () => {
     expect(splitHash('#/run/x?a=1&b=2')).toEqual({ path: '/run/x', query: 'a=1&b=2' });

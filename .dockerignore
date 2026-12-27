@@ -9,6 +9,7 @@ ui/dist
 coverage
 artifacts
 data
+.runner
 secrets
 spike
 docs

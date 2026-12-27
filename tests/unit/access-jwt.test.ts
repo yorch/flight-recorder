@@ -1,7 +1,7 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { type Jwks, verifyAccessJwt } from '../../scripts/access-jwt.ts';
+import { createJwksCache, type Jwks, kidOf, verifyAccessJwt } from '../../scripts/access-jwt.ts';
 
 const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 const jwk = publicKey.export({ format: 'jwk' }) as { kty: string; n: string; e: string };
@@ -65,6 +65,20 @@ describe('verifyAccessJwt', () => {
     assert.equal(verifyAccessJwt(mint({ exp: Math.floor(NOW / 1000) - 3600 }), jwks, opts), null);
   });
 
+  it('rejects a token without a numeric exp', () => {
+    assert.equal(verifyAccessJwt(mint({ exp: undefined }), jwks, opts), null);
+    assert.equal(verifyAccessJwt(mint({ exp: '9999999999' }), jwks, opts), null);
+  });
+
+  it('rejects a token that is not valid yet, beyond the leeway', () => {
+    assert.equal(verifyAccessJwt(mint({ nbf: NOW / 1000 + 120 }), jwks, opts), null);
+    assert.ok(verifyAccessJwt(mint({ nbf: NOW / 1000 + 30 }), jwks, opts));
+  });
+
+  it('rejects another alg even when the RS256 signature is valid', () => {
+    for (const alg of ['RS512', 'HS256', 'none', undefined]) assert.equal(verifyAccessJwt(mint({}, { alg }), jwks, opts), null);
+  });
+
   it('rejects an unknown kid', () => {
     assert.equal(verifyAccessJwt(mint({}, { kid: 'other' }), jwks, opts), null);
   });
@@ -90,5 +104,58 @@ describe('verifyAccessJwt', () => {
 
   it('ignores a key of the wrong type', () => {
     assert.equal(verifyAccessJwt(mint(), { keys: [{ kty: 'EC', kid: KID }] }, opts), null);
+  });
+});
+
+describe('createJwksCache', () => {
+  const MIN = 60_000;
+  const setup = () => {
+    const s = { t: 0, loads: 0, fail: false, kids: ['a'] };
+    const get = createJwksCache(
+      async () => {
+        s.loads += 1;
+        if (s.fail) throw new Error('down');
+        return { keys: s.kids.map((kid) => ({ kid, kty: 'RSA' })) };
+      },
+      () => s.t,
+    );
+    return { s, get };
+  };
+
+  it('caches for an hour and shares one fetch between concurrent requests', async () => {
+    const { s, get } = setup();
+    await Promise.all([get('a'), get('a'), get('a')]);
+    s.t = 59 * MIN;
+    await get('a');
+    assert.equal(s.loads, 1);
+    s.t = 61 * MIN;
+    await get('a');
+    assert.equal(s.loads, 2);
+  });
+
+  it('refetches at once for a rotated key, but not for every unknown kid', async () => {
+    const { s, get } = setup();
+    await get('a');
+    s.t = MIN;
+    s.kids = ['b'];
+    assert.equal((await get('b'))?.keys[0].kid, 'b');
+    for (let i = 0; i < 5; i++) await get(`junk${i}`);
+    assert.equal(s.loads, 2);
+  });
+
+  it('keeps old keys through an outage, for a day at most', async () => {
+    const { s, get } = setup();
+    await get('a');
+    s.fail = true;
+    s.t = 23 * 60 * MIN;
+    assert.ok(await get('a'));
+    s.t = 25 * 60 * MIN;
+    assert.equal(await get('a'), null);
+  });
+
+  it('kidOf reads the header without trusting it', () => {
+    assert.equal(kidOf(mint()), KID);
+    assert.equal(kidOf('garbage'), null);
+    assert.equal(kidOf(''), null);
   });
 });

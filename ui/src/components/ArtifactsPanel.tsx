@@ -1,5 +1,6 @@
 import type { RunJson } from '../lib/api.ts';
 import { artifactUrl } from '../lib/api.ts';
+import { fmtBytes } from '../lib/status.ts';
 import { Panel } from './Panel.tsx';
 
 export const ARTIFACT_FILES: { file: string; what: string }[] = [
@@ -20,28 +21,26 @@ export const ARTIFACT_FILES: { file: string; what: string }[] = [
   { file: 'logs/proxy-access.log', what: 'Egress proxy access log' },
 ];
 
-const fmtBytes = (n: number) => (n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`);
-
 export function EgressPanel({ egress }: { egress: RunJson['egress'] }) {
   if (!egress) return null;
   const denied = egress.denied.reduce((n, d) => n + d.count, 0);
   return (
-    <Panel title="Egress" testId="egress" meta={`${egress.allowed} allowed · ${denied} denied`}>
+    <Panel title="Egress" testId="egress" meta={`${egress.allowed} allowed · ${denied} blocked`}>
       <div className="gauges gauges-2">
         <div className="gauge" data-tone="ok">
           <span>Allowed requests</span>
           <strong>{egress.allowed}</strong>
         </div>
         <div className="gauge" data-tone={denied ? 'bad' : 'idle'}>
-          <span>Denied requests</span>
+          <span>Blocked requests</span>
           <strong>{denied}</strong>
         </div>
       </div>
       {egress.denied.length > 0 ? (
-        <table className="kv-table" aria-label="Denied hosts">
+        <table className="kv-table" aria-label="Blocked hosts">
           <thead>
             <tr>
-              <th>Denied host</th>
+              <th>Blocked host</th>
               <th className="num">Count</th>
             </tr>
           </thead>
@@ -55,7 +54,7 @@ export function EgressPanel({ egress }: { egress: RunJson['egress'] }) {
           </tbody>
         </table>
       ) : (
-        <p className="hint">No request left the allowlist.</p>
+        <p className="hint">Nothing was blocked: every request went to an allowed host.</p>
       )}
     </Panel>
   );

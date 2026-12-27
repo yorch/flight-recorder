@@ -26,7 +26,7 @@ function RosterItem({ r, current }: { r: RunRow; current: boolean }) {
         <span className="roster-title">{r.title ?? r.run_id}</span>
         <span className="roster-meta">
           <span>{r.run_id.slice(-4)}</span>
-          <span>{b.terminal ? fmtAgo(r.ended_at ?? r.started_at ?? r.submitted_at) : b.text}</span>
+          <span>{isTerminalRow(r) ? fmtAgo(r.ended_at ?? r.started_at ?? r.submitted_at) : b.text}</span>
         </span>
       </a>
     </li>
@@ -88,7 +88,7 @@ export function Rail({ route, onHelp }: { route: Route; onHelp: () => void }) {
       <footer className="rail-foot">
         <span className="link-state" data-tone={error ? 'bad' : updatedAt ? 'ok' : 'idle'}>
           <span className="led" data-tone={error ? 'bad' : updatedAt ? 'ok' : 'idle'} aria-hidden="true" />
-          {error ? 'control plane unreachable' : updatedAt ? 'control plane linked' : 'linking…'}
+          {error ? 'Server unreachable' : updatedAt ? 'Connected' : 'Connecting…'}
         </span>
         <button type="button" className="btn ghost small" onClick={onHelp}>
           Shortcuts <kbd>?</kbd>
