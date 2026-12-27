@@ -7,22 +7,20 @@ export interface VerdictInput {
   assertionFailed: boolean;
   /** null = spec.expect absent; otherwise one boolean per expectation. */
   expectResults: boolean[] | null;
-  harnessError: boolean;
   budgetExceeded: boolean;
 }
 
-/** §6.4 verdict table. Budget overruns and harness errors are FAILED. */
+/** §6.4 verdict table. Budget overruns are FAILED; a harness error never gets here, it is ERROR (§6.6). */
 export function computeVerdict(i: VerdictInput): RunStatus {
-  if (i.harnessError || i.budgetExceeded) return 'FAILED';
+  if (i.budgetExceeded) return 'FAILED';
   if (i.claimed === 'FAILED' || i.assertionFailed) return 'FAILED';
   if (i.expectResults === null) return 'UNVERIFIED';
   return i.expectResults.every(Boolean) ? 'PASSED' : 'FAILED';
 }
 
-/** §6.6 exit code: 0 passed, 1 failed, 2 harness/post-processing error, 3 unverified, 4 cancelled. */
-export function exitCode(status: RunStatus, harnessError: boolean): 0 | 1 | 2 | 3 | 4 {
-  if (harnessError) return 2;
-  return ({ PASSED: 0, FAILED: 1, UNVERIFIED: 3, CANCELLED: 4 } as const)[status];
+/** §6.6 exit code: 0 passed, 1 failed, 2 error (setup, harness or post-processing), 3 unverified, 4 cancelled. */
+export function exitCode(status: RunStatus): 0 | 1 | 2 | 3 | 4 {
+  return ({ PASSED: 0, FAILED: 1, ERROR: 2, UNVERIFIED: 3, CANCELLED: 4 } as const)[status];
 }
 
 /** Deterministic evidence only: assert_visual is the acting agent's own opinion (§6.4). */
@@ -30,7 +28,6 @@ export const provesCriterion = (a: Pick<AssertionRecord, 'passed' | 'kind'>): bo
 
 export interface PlanVerdictInput {
   claimed: Status;
-  harnessError: boolean;
   budgetExceeded: boolean;
   cancelled?: boolean;
   /** Every harness-executed assertion action (assert_* kinds), with its criterion claim. */
@@ -50,7 +47,7 @@ export interface PlanVerdictInput {
  */
 export function computePlanVerdict(i: PlanVerdictInput): RunStatus {
   if (i.cancelled) return 'CANCELLED';
-  if (i.harnessError || i.budgetExceeded) return 'FAILED';
+  if (i.budgetExceeded) return 'FAILED';
   if (i.assertions.some((a) => !a.passed)) return 'FAILED';
   if (i.stepDones.some((d) => d.status === 'FAILED')) return 'FAILED';
   if (i.claimed === 'FAILED') return 'FAILED';

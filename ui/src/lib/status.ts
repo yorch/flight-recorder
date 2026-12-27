@@ -37,12 +37,12 @@ export const isTerminalRow = (row: Pick<RunRow, 'status' | 'terminal'>): boolean
 /** One-line meaning of a status that its name does not give away (tooltips). */
 export const STATUS_HELP: Record<string, string> = {
   unverified: 'The agent finished, but no recorded check proves every success criterion.',
-  error: 'The run ended without a result. Open it for the exit code and log.',
+  error: 'A setup or tool problem stopped the run, so it says nothing about the site under test. Not counted in the pass rate.',
   cancelled: 'Stopped before a verdict: cancelled, plan rejected, or approval timed out.',
 };
 
 export const EXIT_HELP =
-  'Process exit code: 0 passed, 1 failed, 2 internal error, 3 unverified, 4 cancelled. Anything else is an infrastructure failure.';
+  'Process exit code: 0 passed, 1 failed, 2 error (setup or tool problem), 3 unverified, 4 cancelled. Anything else is an infrastructure failure.';
 
 /** The fresher of two status.json snapshots: the event stream and the poll can each fall behind the other. */
 export function newerStatus(a: StatusInfo | null, b: StatusInfo | null): StatusInfo | null {

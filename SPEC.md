@@ -565,7 +565,7 @@ Notes:
 | Unauthenticated CDP | Bound to loopback inside the run pair's network namespace; never published. |
 | Untrusted page content | Chrome's own sandbox is on (seccomp-BPF plus namespaces), running as a non-root user with a fresh profile per start. One run per pair, and the pair is destroyed after the run. WebGL is off by default (§2.2). |
 | Capabilities | The orchestrator runs with `cap_drop: ALL` and `no-new-privileges`. The browser container cannot, because both break Chrome's sandboxed zygote *(spike)*. Its isolation is Chrome's sandbox plus the container. |
-| Agent navigating off-target | Main-frame navigations are checked against `TestSpec.allowed_origins` (§5.1); a violation fails the run. |
+| Agent navigating off-target | Main-frame navigations are checked against `TestSpec.allowed_origins` (§5.1); a violation ends the run as `ERROR`. |
 | Prompt injection rigging the result | The run verdict never relies on the agent's own claim (§6.4). |
 | Secret exfiltration | The model sees only placeholders: every string of an observation is redacted before it leaves the harness, and the values of password fields are hidden whatever they are. Each value can be typed only into elements matching its origin and input-type binding, only through its placeholder, and platform keys cannot be used at all (§6.5). All logged strings pass through `redact()`. Screenshots are not redacted: a secret shown in an unmasked field is visible in them. |
 | Data exfiltration by page content | All network egress from the run pair goes through the proxy allowlist (§2.4): navigations, XHR/fetch, beacons, form posts, WebSockets, images. The run pair has no route out, no upstream DNS and no UDP path *(spike: zero leaked requests or datagrams)*. |
@@ -617,7 +617,7 @@ import { performance } from 'node:perf_hooks';
 import { redact } from './secrets.ts';
 
 export type Status = 'PASSED' | 'FAILED';
-export type RunStatus = Status | 'UNVERIFIED' | 'CANCELLED';
+export type RunStatus = Status | 'UNVERIFIED' | 'CANCELLED' | 'ERROR';
 export type Size = { width: number; height: number };
 export type Point = { x: number; y: number };
 export type Box = { x: number; y: number; width: number; height: number };
@@ -832,7 +832,7 @@ export class Session {
 }
 ```
 
-The agent loop checks `session.violation` before every step and fails the run if it is set. Rules for adopted pages:
+The agent loop checks `session.violation` before every step and ends the run as `ERROR` if it is set. Rules for adopted pages:
 
 - **Popups are checked on adoption.** A popup's first navigation commits before Playwright reports the page, so its current URL is checked at once, and later navigations by the listener.
 - **A popup may close itself while it loads.** That is ignored; any other adoption error is a violation.
@@ -1539,7 +1539,8 @@ The agent's own claim is never enough to pass a run, because page content can st
 | `PASSED` | no | absent | `UNVERIFIED` |
 
 - `assert_visual` verdicts come from the acting agent, so they can fail a run but never count toward passing it. Assertions are recorded with their kind, and `provesCriterion()` (passed and not `visual`) is the only test for proof: in the finish nudge, the plan verdict and the report.
-- Budget overruns and harness errors are `FAILED`.
+- Budget overruns are `FAILED`.
+- A harness error is `ERROR`, not `FAILED`: a bad key, an unreachable start page, a dead container or a failed render says nothing about the site under test, so it is no verdict and stays out of the pass rate (§16.3).
 
 ### 6.5 Secrets and Dialogs
 
@@ -1557,12 +1558,12 @@ The agent's own claim is never enough to pass a run, because page content can st
 2. Load the secrets, create the model client, plan and wait for approval (§15.2).
 3. `connect()`: verifies the coordinate invariant. Emit `RUN_START`.
 4. `ScreenRecorder.start()`, then emit `RECORDING_START` with `video_start_ms`. Recording starts before the first step.
-5. Execute the harness's own `navigate` step to `start_url` as step `s0000` (no thinking phase), then `runAgent()`, whose steps start at `s0001`. Unexpected harness errors become `FAILED` with summary `Harness error: …`.
+5. Execute the harness's own `navigate` step to `start_url` as step `s0000` (no thinking phase), then `runAgent()`, whose steps start at `s0001`. Unexpected harness errors become `ERROR` with summary `Harness error: …`. When the test already had a verdict (for example, only the render failed), the summary keeps it: `(The test itself had ended FAILED: …)`.
 6. Check `spec.expect`, take the final screenshot, evaluate (§15.4), and compute the run verdict (§6.4, §15.5). A `session.violation` or a recorder that died, up to this point, is a harness error.
 7. Emit `RUN_END` with the verdict, `ScreenRecorder.stop()`, emit `RECORDING_STOP`, and close the log. Copy `/proxy-logs/access.log` to `logs/proxy-access.log`. If it's missing, `egress` is `null` and a warning goes to `logs/harness.log`; any other read error is a harness error. A network log that does not close in time is only a warning.
 8. Run post-processing (§7).
-9. Write `report.*` (§15.6), then `run.json` last and atomically (temporary file and rename), so its appearance means that everything else is there. Its status wins over the `RUN_END` event when something failed in between; `chapters.json` is updated to match. It includes an `egress` summary: `{ allowed: <count>, denied: [{ "host": "host:port", "count": n }] }`, grouped from the proxy's `TCP_DENIED*` lines. Denied requests are reported, not failed: Chrome's own background requests (for example, `www.google.com:443`) appear there routinely. A denied main-frame navigation already fails the run through `session.violation`.
-10. Exit code: `0` passed, `1` test failed, `2` harness or post-processing error, `3` unverified, `4` cancelled (§15.5), with or without a plan.
+9. Write `report.*` (§15.6), then `run.json` last and atomically (temporary file and rename), so its appearance means that everything else is there. Its status wins over the `RUN_END` event when something failed in between; `chapters.json` is updated to match. It includes an `egress` summary: `{ allowed: <count>, denied: [{ "host": "host:port", "count": n }] }`, grouped from the proxy's `TCP_DENIED*` lines. Denied requests are reported, not failed: Chrome's own background requests (for example, `www.google.com:443`) appear there routinely. A denied main-frame navigation already ends the run `ERROR` through `session.violation`.
+10. Exit code: `0` passed, `1` test failed, `2` error (setup, harness or post-processing), `3` unverified, `4` cancelled (§15.5), with or without a plan.
 
 **Cancelling.** `/control/cancel` (polled twice a second) or `SIGTERM` interrupts planning, approval, execution, expectations and evaluation, and the run ends `CANCELLED`. A cancelled run does not wait for the proxy to log the model tunnel. What was recorded is still rendered, but `SIGTERM` means the container is about to be killed, so it also stops rendering. A cancel file that appears after the verdict changes nothing; `SIGTERM` during rendering ends the run `CANCELLED`. Trouble while wrapping up a cancelled run goes to `logs/harness.log` and does not change its status.
 
@@ -2003,7 +2004,7 @@ One run pair per test run, isolated by project name. In the spike, a pair used a
 1. `docker compose build` succeeds on `linux/amd64` and `linux/arm64`.
 2. No host ports are published, and `curl localhost:9222` from the host fails.
 3. **Sandbox:** `chrome://sandbox` in the running browser reports "You are adequately sandboxed", and `start-chrome` contains no `--no-sandbox`.
-4. The coordinate invariant (§3) passes on startup. A deliberately broken configuration (for example, without `--kiosk`) aborts with exit code 2.
+4. The coordinate invariant (§3) passes on startup. A deliberately broken configuration (for example, without `--kiosk`) aborts with status `ERROR` and exit code 2.
 5. **Sync:** on a calibration page where a click toggles the page between red and white, measure 10 clicks. For each, the delay is the first changed frame in `raw.mkv` (real frame `pts`, mapped through §4.1) minus the page-side click timestamp.
    - Every delay must be ≥ 0. A negative delay would mean the anchor is wrong.
    - The minimum delay must be ≤ 50 ms. True paint latency is ≥ 0, so the minimum bounds the systematic anchor error, which is what chapter and zoom alignment depend on.
@@ -2214,13 +2215,14 @@ A criterion is **verified** when at least one `assert_visible`, `assert_text` or
 
 | Condition | Status |
 |---|---|
-| Harness error or budget exceeded | `FAILED` |
+| Harness error | `ERROR` (exit 2) |
+| Budget exceeded | `FAILED` |
 | Any assertion failed, any `step_done` FAILED, agent claimed `FAILED`, any criterion `NOT_MET`, any `high` issue, or any `spec.expect` check failed | `FAILED` |
 | Agent claimed `PASSED`, every plan step `step_done` PASSED, every criterion verified, and `spec.expect` (if present) all pass | `PASSED` |
 | Anything else (for example, a criterion with no passing assertion, one marked `UNCLEAR`, or a plan step never closed) | `UNVERIFIED` |
 | Rejected or timed-out plan, or a cancel from the control plane | `CANCELLED` (exit 4) |
 
-The evaluator can only downgrade a run: its `MET` never passes a criterion without deterministic evidence. `RunStatus` becomes `PASSED | FAILED | UNVERIFIED | CANCELLED`.
+The evaluator can only downgrade a run: its `MET` never passes a criterion without deterministic evidence. `RunStatus` becomes `PASSED | FAILED | UNVERIFIED | CANCELLED | ERROR`.
 
 ### 15.6 Status and Report
 
@@ -2305,7 +2307,7 @@ Node 26 with `node:http`. It serves the built SPA and a JSON API. `api.ts` only 
 
 ### 16.3 Web UI (`ui/`, React + Vite + TypeScript)
 
-- **Runs list:** status badges (queued, planning, awaiting approval, running, evaluating, passed, failed, unverified, cancelled, error), title, model, created, duration, steps and tokens. Filterable, auto-refreshing. A run that ended without a result shows as `error` (or `cancelled`) and an `error` counts under Needs attention.
+- **Runs list:** status badges (queued, planning, awaiting approval, running, evaluating, passed, failed, unverified, cancelled, error), title, model, created, duration, steps and tokens. Filterable, auto-refreshing. A run that ended without a result shows as `error` (or `cancelled`), like one whose `run.json` says `ERROR`. An `error` counts under Needs attention and not in the pass rate, which is passed / (passed + failed).
 - **New run:** the form from §16.2, including the `network` egress preset. "Review plan before executing" is off by default. The form checks URLs, hosts, origins, numbers and the file limits before sending, marks the invalid field, and shows server errors next to the submit button. It cannot be submitted until the model list has loaded. The first model with a configured key is preselected; `stub` (labelled "test only, no AI") only when there is none.
 - **Live progress:** while a run is non-terminal the detail view shows everything the harness knows, updating over SSE: the current phase and plan step, each plan step's status, the rolling agent step log (step id, action kind, label, result), the latest observation screenshot, a compact event timeline, and counters (elapsed time, steps, model tokens). The `progress` snapshot — `{ phase, plan_step, step_id, plan_steps, steps, latest_screenshot, counters: { elapsed_s, steps, tokens }, events }` — is derived from `status.json`, `plan.json`, `events.jsonl`, `agent/transcript.jsonl` (model token usage) and the screenshots directory.
 - **Run detail:**

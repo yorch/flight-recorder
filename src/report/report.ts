@@ -200,7 +200,7 @@ export function renderReportMd(r: ReportJson): string {
 }
 
 const CSS = `body{font-family:system-ui,-apple-system,sans-serif;max-width:1100px;margin:2em auto;padding:0 1em;color:#222}
-h1{font-size:1.6em}.status-PASSED{color:#0a7a2f}.status-FAILED{color:#b00}.status-UNVERIFIED,.status-CANCELLED{color:#a60}
+h1{font-size:1.6em}.status-PASSED{color:#0a7a2f}.status-FAILED,.status-ERROR{color:#b00}.status-UNVERIFIED,.status-CANCELLED{color:#a60}
 table{border-collapse:collapse;width:100%;margin:1em 0}td,th{border:1px solid #ddd;padding:.4em .6em;text-align:left;font-size:.9em}
 video{width:100%;background:#000}section{margin:1.5em 0}.gallery{display:flex;flex-wrap:wrap;gap:8px}
 .gallery img{max-width:240px;border:1px solid #ddd}.issue-high{border-left:4px solid #b00;padding:.3em .8em}

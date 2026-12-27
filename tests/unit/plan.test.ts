@@ -15,7 +15,6 @@ const plan: Plan = {
 const evalOk: Evaluation = { criteria: [{ id: 'c1', status: 'MET', evidence: 'e', screenshots: [] }], issues: [], conclusions: 'ok' };
 const base: PlanVerdictInput = {
   claimed: 'PASSED' as const,
-  harnessError: false,
   budgetExceeded: false,
   assertions: [{ criterion: 'c1', passed: true, kind: 'visible' }],
   stepDones: [
@@ -30,10 +29,9 @@ const base: PlanVerdictInput = {
 describe('computePlanVerdict (§15.5 table)', () => {
   const rows: [string, Partial<typeof base>, string][] = [
     ['all green -> PASSED', {}, 'PASSED'],
-    ['harness error -> FAILED', { harnessError: true }, 'FAILED'],
     ['budget exceeded -> FAILED', { budgetExceeded: true }, 'FAILED'],
     ['cancelled -> CANCELLED', { cancelled: true }, 'CANCELLED'],
-    ['cancelled beats everything', { cancelled: true, harnessError: true }, 'CANCELLED'],
+    ['cancelled beats everything', { cancelled: true, budgetExceeded: true }, 'CANCELLED'],
     ['failed assertion -> FAILED', { assertions: [{ criterion: 'c1', passed: false, kind: 'visible' }] }, 'FAILED'],
     ['step_done FAILED -> FAILED', { stepDones: [...base.stepDones.slice(0, 1), { plan_step: 'p2', status: 'FAILED' }] }, 'FAILED'],
     ['claimed FAILED -> FAILED', { claimed: 'FAILED' }, 'FAILED'],

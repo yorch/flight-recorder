@@ -12,7 +12,7 @@ export interface Chapter {
 
 /** Run status for chapters.json: a missing RUN_END means the run was truncated or killed. */
 export function runStatusForChapters(runEnd: { status: RunStatus } | undefined): RunStatus {
-  return runEnd ? runEnd.status : 'FAILED';
+  return runEnd ? runEnd.status : 'ERROR';
 }
 
 export function buildChapters(events: TimelineEvent[], segs: Segment[], rel: (ms: number) => number): Chapter[] {

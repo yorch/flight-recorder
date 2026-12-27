@@ -21,15 +21,14 @@ const must = <T>(v: T | null | undefined): NonNullable<T> => {
 
 describe('computeVerdict (§6.4 table)', () => {
   const rows: [Parameters<typeof computeVerdict>[0], ReturnType<typeof computeVerdict>][] = [
-    [{ claimed: 'FAILED', assertionFailed: false, expectResults: null, harnessError: false, budgetExceeded: false }, 'FAILED'],
-    [{ claimed: 'FAILED', assertionFailed: true, expectResults: [true], harnessError: false, budgetExceeded: false }, 'FAILED'],
-    [{ claimed: 'PASSED', assertionFailed: true, expectResults: [true], harnessError: false, budgetExceeded: false }, 'FAILED'],
-    [{ claimed: 'PASSED', assertionFailed: false, expectResults: [true, true], harnessError: false, budgetExceeded: false }, 'PASSED'],
-    [{ claimed: 'PASSED', assertionFailed: false, expectResults: [true, false], harnessError: false, budgetExceeded: false }, 'FAILED'],
-    [{ claimed: 'PASSED', assertionFailed: false, expectResults: null, harnessError: false, budgetExceeded: false }, 'UNVERIFIED'],
-    [{ claimed: 'PASSED', assertionFailed: false, expectResults: [], harnessError: false, budgetExceeded: false }, 'PASSED'],
-    [{ claimed: 'PASSED', assertionFailed: false, expectResults: [true], harnessError: true, budgetExceeded: false }, 'FAILED'],
-    [{ claimed: 'PASSED', assertionFailed: false, expectResults: [true], harnessError: false, budgetExceeded: true }, 'FAILED'],
+    [{ claimed: 'FAILED', assertionFailed: false, expectResults: null, budgetExceeded: false }, 'FAILED'],
+    [{ claimed: 'FAILED', assertionFailed: true, expectResults: [true], budgetExceeded: false }, 'FAILED'],
+    [{ claimed: 'PASSED', assertionFailed: true, expectResults: [true], budgetExceeded: false }, 'FAILED'],
+    [{ claimed: 'PASSED', assertionFailed: false, expectResults: [true, true], budgetExceeded: false }, 'PASSED'],
+    [{ claimed: 'PASSED', assertionFailed: false, expectResults: [true, false], budgetExceeded: false }, 'FAILED'],
+    [{ claimed: 'PASSED', assertionFailed: false, expectResults: null, budgetExceeded: false }, 'UNVERIFIED'],
+    [{ claimed: 'PASSED', assertionFailed: false, expectResults: [], budgetExceeded: false }, 'PASSED'],
+    [{ claimed: 'PASSED', assertionFailed: false, expectResults: [true], budgetExceeded: true }, 'FAILED'],
   ];
   rows.forEach(([input, want], i) => {
     it(`row ${i} -> ${want}`, () => assert.equal(computeVerdict(input), want));
@@ -38,12 +37,12 @@ describe('computeVerdict (§6.4 table)', () => {
 
 describe('exitCode (§6.6)', () => {
   it('maps statuses', () => {
-    assert.equal(exitCode('PASSED', false), 0);
-    assert.equal(exitCode('FAILED', false), 1);
-    assert.equal(exitCode('UNVERIFIED', false), 3);
-    assert.equal(exitCode('CANCELLED', false), 4);
+    assert.equal(exitCode('PASSED'), 0);
+    assert.equal(exitCode('FAILED'), 1);
+    assert.equal(exitCode('UNVERIFIED'), 3);
+    assert.equal(exitCode('CANCELLED'), 4);
+    assert.equal(exitCode('ERROR'), 2);
   });
-  it('harness error wins', () => assert.equal(exitCode('PASSED', true), 2));
 });
 
 describe('Budget', () => {

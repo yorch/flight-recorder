@@ -121,9 +121,9 @@ async function main(): Promise<number> {
   const recorder = new ScreenRecorder({ display: cfg.display, width: cfg.screen.width, height: cfg.screen.height, fps: 30 });
   const budget = new Budget({ timeout_s: spec.timeout_s, max_model_tokens: spec.max_model_tokens });
 
-  let status = 'FAILED' as RunStatus; // assigned in closures, which narrowing does not see
+  let status = 'ERROR' as RunStatus; // assigned in closures, which narrowing does not see
   let summary = '';
-  let harnessError = false;
+  let decided = false; // the test itself has a verdict, whatever fails while wrapping up
   let chromeVersion = 'unknown';
   let outcome: AgentOutcome = { claimed: 'FAILED', summary: 'not run' };
   let session: Session | null = null;
@@ -142,18 +142,21 @@ async function main(): Promise<number> {
   const fail = (what: string, err: unknown) => {
     if (err instanceof RunCancelled) {
       if (status !== 'CANCELLED') summary = err.message;
-      status = 'CANCELLED';
-      harnessError = false; // exit 4, whatever failed before (§6.6)
+      status = 'CANCELLED'; // exit 4, whatever failed before (§6.6)
       return;
     }
     if (status === 'CANCELLED') return warn(what, err); // trouble while wrapping up does not change what the user asked for
-    status = 'FAILED';
     if (err instanceof BudgetExceeded) {
+      status = 'FAILED';
+      decided = true;
       summary = err.message;
       return;
     }
-    harnessError = true;
-    summary = `${what}: ${message(err)}`;
+    // Not a verdict on the site under test, but one already reached must not get lost.
+    const before = decided ? ` (The test itself had ended ${status}: ${summary})` : '';
+    decided = false;
+    status = 'ERROR';
+    summary = `${what}: ${message(err)}${before}`;
   };
 
   /** Browser phase: record, run the agent, check expectations, evaluate, compute the verdict. */
@@ -246,9 +249,10 @@ async function main(): Promise<number> {
     const { claimed } = outcome;
     status =
       plan && evaluation
-        ? computePlanVerdict({ claimed, harnessError, budgetExceeded, assertions, stepDones, plan, evaluation, expectResults })
-        : computeVerdict({ claimed, harnessError, budgetExceeded, assertionFailed: outcome.assertionFailed ?? false, expectResults });
+        ? computePlanVerdict({ claimed, budgetExceeded, assertions, stepDones, plan, evaluation, expectResults })
+        : computeVerdict({ claimed, budgetExceeded, assertionFailed: outcome.assertionFailed ?? false, expectResults });
     summary = outcome.summary;
+    decided = true;
   };
 
   writeStatus('planning');
@@ -359,7 +363,7 @@ async function main(): Promise<number> {
     fail('Report error', err);
   }
 
-  const code = exitCode(status, harnessError);
+  const code = exitCode(status);
   const timemap = readJson<{ duration_raw_s?: number; duration_out_s?: number }>(inRun('timemap.json'));
   const run = {
     run_id: cfg.runId,

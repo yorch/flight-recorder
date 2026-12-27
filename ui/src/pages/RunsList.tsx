@@ -149,7 +149,7 @@ export function RunsList() {
         <div className="kpi kpi-static">
           <span className="kpi-label">Pass rate</span>
           <strong className="kpi-value">{decided > 0 ? `${Math.round(((passed ?? 0) / decided) * 100)}%` : '—'}</strong>
-          <span className="kpi-sub">of passed + failed</span>
+          <span className="kpi-sub">of passed + failed; errors not counted</span>
         </div>
       </div>
       {runs && runs.length > 0 && <OutcomeStrip runs={runs} />}
