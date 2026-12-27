@@ -59,6 +59,34 @@ describe('report content (§15.6)', () => {
     }
   });
 
+  it("separates the reason, the agent claim, the checks and Chrome's own traffic", () => {
+    const r = buildReportJson({
+      ...input,
+      summary: 'Expectation not met: x',
+      agent_summary: 'It <b>worked</b>',
+      expectations: [{ check: 'x', passed: false, error: 'got y' }],
+      plan: null,
+      egress: {
+        allowed: 1,
+        denied: [
+          { host: 'evil.test:80', count: 2 },
+          { host: 'www.google.com:443', count: 9, background: true },
+        ],
+      },
+    });
+    const both = [renderReportMd(r), renderReportHtml(r)];
+    for (const out of both) {
+      assert.match(out, /Agent's own summary:/);
+      assert.ok(out.includes('Expected: x: FAIL (got y)'));
+      assert.ok(out.includes('heading shown: PASS')); // no plan: assertions are listed here
+      assert.ok(out.includes('denied: evil.test:80 ×2'));
+      assert.match(out, /background traffic: www\.google\.com:443 ×9/);
+      assert.ok(!out.includes('<b>worked'));
+    }
+    const same = buildReportJson({ ...input, agent_summary: forged });
+    assert.ok(!renderReportMd(same).includes("Agent's own summary"));
+  });
+
   it('model text cannot forge lines, images or HTML in report.md', () => {
     assert.equal(md.split('\n').filter((l) => l.startsWith('**Status:**')).length, 1);
     assert.ok(!md.includes('![x]'));

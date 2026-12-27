@@ -332,8 +332,9 @@ describe('api handler over a real http server', () => {
     const badPlan = await api('POST', `/api/runs/${id}/approve`, { body: { plan: { title: '' } } });
     assert.equal(badPlan.code, 400);
     const rr = await api('POST', `/api/runs/${id}/reject`, { body: {} });
-    assert.equal(rr.code, 200);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, 'requests', id, 'control', 'approval.json'), 'utf8')).decision, 'reject');
+    assert.equal(rr.code, 409); // the first decision stands
+    assert.match(rr.body, /already approved/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, 'requests', id, 'control', 'approval.json'), 'utf8')).decision, 'approve');
     const rc = await api('POST', `/api/runs/${id}/cancel`, { body: {} });
     assert.equal(rc.code, 200);
     assert.deepEqual(runnerCalls.at(-1), { method: 'cancel', id });

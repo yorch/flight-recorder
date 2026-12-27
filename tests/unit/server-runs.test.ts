@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApiHandler } from '../../src/server/api.ts';
 import { buildSpec, FormError, formFromBody } from '../../src/server/form.ts';
-import { ARTIFACT_CSP, artifactCsp, REPORT_CSP } from '../../src/server/guards.ts';
+import { ARTIFACT_CSP, artifactCsp, MEDIA_CSP, REPORT_CSP } from '../../src/server/guards.ts';
 import { parseMultipart } from '../../src/server/multipart.ts';
 import { mergeRunState } from '../../src/server/run-store.ts';
 import { httpRunnerClient, type RunnerClient, RunnerError, type RunnerRun } from '../../src/server/runner-client.ts';
@@ -29,7 +29,7 @@ const listen = async (handler: http.RequestListener): Promise<number> => {
 };
 
 /** The real handler over HTTP, with a scripted runner. */
-async function harness(overrides: Partial<RunnerClient> = {}) {
+async function harness(overrides: Partial<RunnerClient> = {}, watchMs?: number) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'server-runs-'));
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const calls: string[] = [];
@@ -58,6 +58,7 @@ async function harness(overrides: Partial<RunnerClient> = {}) {
     uiDist: path.join(root, 'dist'),
     allowedHosts: () => [`127.0.0.1:${port}`],
     runner,
+    watchMs,
     sse: { pollMs: 20, heartbeatMs: 50, runnerMs: 30 },
   });
   port = await listen((req, res) => void handler(req, res));
@@ -127,14 +128,20 @@ describe('run list and detail', () => {
       { run_id: A, state: 'running' },
       { run_id: B, state: 'exited', exit_code: 1, started_at: 's', ended_at: 'e' },
     ];
-    const h = await harness({ list: async () => live });
+    const h = await harness({
+      list: async () => live,
+      status: async (id) => ({ ...live.find((r) => r.run_id === id), state: 'exited', error: 'boom' }),
+    });
     h.seed(OLD, { 'run.json': '{"status":"PASSED","exit_code":0}' });
     await h.rows();
     assert.deepEqual(h.calls, []);
     h.seed(A, { 'status.json': '{"phase":"evaluating"}' });
     h.seed(B, { 'status.json': '{"phase":"running"}' });
     const rows = await h.rows();
-    assert.deepEqual(h.calls, ['list']);
+    assert.deepEqual(h.calls, ['list', 'status']); // once, for the reason of the run that just ended
+    await h.rows();
+    assert.deepEqual(h.calls, ['list', 'status', 'list']);
+    assert.equal(rows[0].summary, 'boom');
     assert.deepEqual(
       rows.map((r) => [r.run_id, r.status, r.terminal, r.exit_code, r.ended_at]),
       [
@@ -174,6 +181,51 @@ describe('run list and detail', () => {
     assert.equal(d.progress.counters.elapsed_s, 30); // the clock stopped when the runner saw it end
     assert.equal(d.events.count, 1); // the half-written last line does not blank the summary
     assert.equal(d.events.tail[0].type, 'RUN_START');
+  });
+  it('a run seen to end stays ended, with its reason, once the runner is down or has forgotten it', async () => {
+    let list: RunnerClient['list'] = unreachable;
+    let answer: () => Promise<RunnerRun | null> = async () => ({
+      state: 'exited',
+      exit_code: 137,
+      error: 'killed',
+      log_tail: 'tail',
+      ended_at: 'e',
+    });
+    const h = await harness({ status: () => answer(), list: () => list() });
+    h.seed(OLD, { 'status.json': '{"phase":"running"}' });
+    assert.equal((await h.detail(OLD)).runner_reachable, true);
+    for (const next of [unreachable, async () => null]) {
+      answer = next;
+      const d = await h.detail(OLD);
+      assert.deepEqual(
+        [d.display_status, d.terminal, d.runner_error, d.runner_exit_code, d.runner_log_tail],
+        ['ERROR', true, 'killed', 137, 'tail'],
+      );
+      assert.equal(d.runner_reachable, next !== unreachable);
+      const [r] = await h.rows();
+      assert.deepEqual([r.status, r.summary, r.exit_code, r.ended_at], ['ERROR', 'killed', 137, 'e']);
+    }
+    answer = async () => ({ state: 'running' }); // a live answer still wins
+    assert.equal((await h.detail(OLD)).terminal, false);
+    list = async () => [{ run_id: OLD, state: 'running' }];
+    assert.deepEqual([(await h.rows())[0].status, (await h.rows())[0].summary], ['running', null]);
+  });
+  it('notices an end that nobody was watching', async () => {
+    const h = await harness(
+      { list: async () => [{ run_id: OLD, state: 'exited' }], status: async () => ({ state: 'exited', error: 'killed' }) },
+      10,
+    );
+    h.seed(OLD);
+    const file = path.join(h.requests, OLD, 'ended.json');
+    for (let i = 0; i < 100 && !fs.existsSync(file); i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).error, 'killed');
+  });
+  it('the list says whether the runner answered, when it had to be asked', async () => {
+    const h = await harness({ list: unreachable });
+    const reachable = async () => JSON.parse((await h.call('GET', '/api/runs')).body).runner_reachable;
+    assert.equal(await reachable(), null);
+    h.seed(OLD);
+    assert.equal(await reachable(), false);
   });
   it('explains a run the runner has no record of', async () => {
     const h = await harness();
@@ -415,6 +467,8 @@ describe('static files', () => {
     assert.equal((await h.call('GET', `/artifacts/${OLD}/report.html`)).headers['content-security-policy'], REPORT_CSP);
     assert.equal((await h.call('GET', `/artifacts/${OLD}/other.html`)).headers['content-security-policy'], ARTIFACT_CSP);
     assert.equal(artifactCsp(`${OLD}/logs/report.html`), ARTIFACT_CSP);
+    for (const f of ['final.mp4', 'raw.mkv']) assert.equal(artifactCsp(`${OLD}/${f}`), MEDIA_CSP);
+    assert.doesNotMatch(MEDIA_CSP, /sandbox|script-src/); // a sandboxed document cannot load its own video
     assert.match(REPORT_CSP, /^sandbox allow-same-origin; default-src 'none'/);
     assert.doesNotMatch(REPORT_CSP, /allow-scripts|script-src/);
   });

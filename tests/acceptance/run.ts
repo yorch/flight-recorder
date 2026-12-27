@@ -263,16 +263,20 @@ const CRITERIA: Criterion[] = [
   },
   {
     id: 4,
-    title: 'Broken screen config aborts with exit 2',
+    title: 'Broken screen config aborts with ERROR, exit 2',
     run: async () => {
       const r = runTest('specs/login.json', 'login.json', { COMPOSE_OVERLAYS: `${OVERLAY} tests/acceptance/compose.broken-screen.yml` });
       let summary = '';
+      let status = '';
       try {
-        summary = runJson(r.dir).summary;
+        ({ summary, status } = runJson(r.dir));
       } catch {
         summary = 'no run.json';
       }
-      return { pass: r.code === 2 && /invariant|Invariant|Screen\/viewport/i.test(summary + r.out), evidence: { code: r.code, summary } };
+      return {
+        pass: r.code === 2 && status === 'ERROR' && /invariant|Invariant|Screen\/viewport/i.test(summary + r.out),
+        evidence: { code: r.code, status, summary },
+      };
     },
   },
   {
@@ -1625,7 +1629,7 @@ const CRITERIA: Criterion[] = [
         evilArrived.some((l) => /k=fetch/.test(l.path ?? '')) &&
         probeBody?.results?.img_evil?.ok === true &&
         rOff.code === 2 &&
-        jOff.status === 'FAILED' &&
+        jOff.status === 'ERROR' &&
         s0000?.status === 'FAILED' &&
         /CONNECT app\.test:443/.test(accLog) &&
         (jOff.egress?.denied ?? []).some((d: { host: string }) => d.host === 'app.test:443') &&

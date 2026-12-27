@@ -332,30 +332,51 @@ describe('assertions wait for the page', () => {
   it('checkExpectation polls, and is false for a blocked page, a timeout or a bad pattern', async () => {
     const h = await setup();
     const visible = { kind: 'visible', role: 'button', name: 'b' } as const;
-    assert.equal(await checkExpectation(h.session, visible), true);
+    assert.equal((await checkExpectation(h.session, visible)).passed, true);
     let reads = 0;
     Object.assign(h.el, { innerText: async () => (++reads < 2 ? '' : 'ok') });
-    assert.equal(await checkExpectation(h.session, { kind: 'text', role: 'status', name: 's', contains: 'ok' }), true);
-    assert.equal(await checkExpectation(h.session, { kind: 'url', matches: '^http://app' }), true);
-    assert.equal(await checkExpectation(h.session, { kind: 'url', matches: 'nope' }, { timeoutMs: 10 }), false);
-    assert.equal(await checkExpectation(h.session, { kind: 'url', matches: '(' }), false);
+    assert.equal((await checkExpectation(h.session, { kind: 'text', role: 'status', name: 's', contains: 'ok' })).passed, true);
+    assert.equal((await checkExpectation(h.session, { kind: 'url', matches: '^http://app' })).passed, true);
+    assert.equal((await checkExpectation(h.session, { kind: 'url', matches: 'nope' }, { timeoutMs: 10 })).passed, false);
+    assert.equal((await checkExpectation(h.session, { kind: 'url', matches: '(' })).passed, false);
     h.el.waitFor = async () => {
       throw new errors.TimeoutError('slow');
     };
-    assert.equal(await checkExpectation(h.session, visible), false);
+    assert.equal((await checkExpectation(h.session, visible)).passed, false);
     h.el.waitFor = () => Promise.reject(new Error('strict mode violation')); // ambiguous name
-    assert.equal(await checkExpectation(h.session, visible), false);
+    assert.equal((await checkExpectation(h.session, visible)).passed, false);
     h.el.waitFor = never;
     await assert.rejects(checkExpectation(h.session, visible, { signal: abortAfter(5, () => new RunCancelled()) }), RunCancelled);
     openDialog(h.page);
-    assert.equal(await checkExpectation(h.session, visible), false);
+    assert.equal((await checkExpectation(h.session, visible)).passed, false);
+  });
+
+  it('checkExpectation names the check and what was there instead, and leaks no secret', async () => {
+    const h = await setup();
+    fs.writeFileSync(path.join(h.dir, 'MAIL'), 'a.b+c@x.test');
+    loadSecrets(['MAIL'], h.dir);
+    try {
+      Object.assign(h.el, { innerText: async () => `Hello\n${'x'.repeat(195)} a.b+c@x.test` });
+      const text = await checkExpectation(h.session, { kind: 'text', role: 'status', name: 's', contains: 'Saved' }, { timeoutMs: 10 });
+      assert.equal(text.check, 'status "s" contains "Saved"');
+      assert.match(text.error ?? '', /^it says "Hello xxx/);
+      const url = await checkExpectation(h.session, { kind: 'url', matches: 'u={{secret:MAIL}}$' }, { timeoutMs: 10 });
+      assert.deepEqual(url, {
+        check: 'URL matches u={{secret:MAIL}}$',
+        passed: false,
+        error: `it is ${h.page.address}`,
+      });
+      assert.ok(!text.error?.includes('a.b'), text.error ?? '');
+    } finally {
+      _resetSecrets();
+    }
   });
 
   it('checkExpectation interrupts a catastrophic pattern', async () => {
     const h = await setup();
     h.page.address = `${ORIGIN}/${'a'.repeat(40)}!`;
     const t0 = Date.now();
-    assert.equal(await checkExpectation(h.session, { kind: 'url', matches: '/(a+)+$' }), false);
+    assert.equal((await checkExpectation(h.session, { kind: 'url', matches: '/(a+)+$' })).passed, false);
     assert.ok(Date.now() - t0 < 3_000);
   });
 
@@ -366,7 +387,7 @@ describe('assertions wait for the page', () => {
     try {
       const text = { kind: 'text', role: 'status', name: 's', contains: 'Hi {{secret:MAIL}}' } as const;
       Object.assign(h.el, { innerText: async () => 'Hi a b+c@x.test' });
-      assert.equal(await checkExpectation(h.session, text), true);
+      assert.equal((await checkExpectation(h.session, text)).passed, true);
       const url = { kind: 'url', matches: 'user={{secret:MAIL}}$' } as const;
       for (const [query, ok] of [
         ['a b+c@x.test', true],
@@ -375,7 +396,7 @@ describe('assertions wait for the page', () => {
         ['a bbc@x.test', false], // the value is text, not a pattern
       ] as const) {
         h.page.address = `${ORIGIN}/?user=${query}`;
-        assert.equal(await checkExpectation(h.session, url, { timeoutMs: 10 }), ok, query);
+        assert.equal((await checkExpectation(h.session, url, { timeoutMs: 10 })).passed, ok, query);
       }
     } finally {
       _resetSecrets();

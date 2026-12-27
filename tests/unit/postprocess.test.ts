@@ -294,9 +294,9 @@ describe('segments/setpts robustness', () => {
 });
 
 describe('runStatusForChapters', () => {
-  it('uses RUN_END status when present and FAILED when the run was truncated', () => {
+  it('uses RUN_END status when present and ERROR when the run was truncated', () => {
     assert.equal(runStatusForChapters({ status: 'PASSED' }), 'PASSED');
     assert.equal(runStatusForChapters({ status: 'UNVERIFIED' }), 'UNVERIFIED');
-    assert.equal(runStatusForChapters(undefined), 'FAILED');
+    assert.equal(runStatusForChapters(undefined), 'ERROR');
   });
 });

@@ -1,6 +1,6 @@
 import { createWriteStream, type WriteStream } from 'node:fs';
 import type { Page, Request } from 'playwright-core';
-import { parseAccessLogLine } from './egress.ts';
+import { hostPort, parseAccessLogLine } from './egress.ts';
 import { redactDeep } from './secrets.ts';
 
 /** One line of `network.jsonl`: request/response headers only, never bodies (§15.6). */
@@ -42,6 +42,8 @@ export class NetworkLog {
   private readonly pending = new Map<Request, Pending>();
   private readonly inFlight = new Set<Promise<void>>();
   private readonly file: string;
+  /** host:port of everything a page asked for, whatever became of it. */
+  readonly hosts = new Set<string>();
 
   constructor(file: string) {
     this.file = file;
@@ -49,6 +51,7 @@ export class NetworkLog {
 
   attach(page: Page): void {
     page.on('request', (r) => {
+      this.hosts.add(hostPort(r.url()));
       this.pending.set(r, { seq: this.seq++, t_ms: Date.now(), headers_out: pick(r.headers(), REQ_HEADERS) });
     });
     page.on('requestfinished', (r) => this.track(this.finish(r, false)));

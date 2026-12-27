@@ -50,8 +50,15 @@ export const ARTIFACT_CSP = `sandbox; ${ARTIFACT_DIRECTIVES}`;
  */
 export const REPORT_CSP = `sandbox allow-same-origin; ${ARTIFACT_DIRECTIVES}; base-uri 'none'; form-action 'none'`;
 
+/**
+ * Chrome's own player for a video opened directly is a document with this policy, and in the opaque
+ * origin of a sandbox `media-src 'self'` matches nothing. The type is fixed (nosniff), so nothing in it can run.
+ */
+export const MEDIA_CSP = `${ARTIFACT_DIRECTIVES}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+
 /** CSP for an artifact, by its path under the artifacts root (`<run_id>/…`). */
 export function artifactCsp(rel: string): string {
+  if (/\.(mp4|mkv|webm)$/i.test(rel)) return MEDIA_CSP;
   return /^[^/\\]+[/\\]report\.html$/.test(rel) ? REPORT_CSP : ARTIFACT_CSP;
 }
 

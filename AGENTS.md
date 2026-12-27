@@ -28,7 +28,7 @@ To use the platform: `sh scripts/setup-test-secrets.sh`, start the runner (`bun 
 The runner reads `./secrets/RUNNER_TOKEN` (auto-generated on first start) and drives `docker compose` with `spawn` and an argument array — no shell. Request dirs live in `./data/requests/<run_id>/` (`request.json`, `spec.json`, `assets/`, `control/`, `stub/`). The UI writes them. Because the ui container can rewrite them at any time, the runner copies each request into `./.runner/<run_id>/input/`, validates and mounts only the copy (at `/run-input`; `control/` at `/control`) via a generated `compose.run.yml` overlay.
 
 - The TestSpec schema is strict: unknown keys fail the run before it starts.
-- A run that ends without `run.json` shows as `ERROR` or `CANCELLED` with `terminal: true` (SPEC §16.2). An unreachable runner alone never makes a run terminal.
+- A run that ends without `run.json` shows as `ERROR` or `CANCELLED` with `terminal: true` (SPEC §16.2). An unreachable runner alone never makes a run terminal. The control plane keeps such an end in the request dir's `ended.json`.
 - `network: "full"` still blocks private, loopback, link-local and metadata addresses unless the spec lists the host (SPEC §2.4).
 - On Linux with a host uid other than 1000, start the console with `UI_UID=$(id -u) UI_GID=$(id -g)`.
 - Environment variables are listed in SPEC §10.
@@ -83,7 +83,7 @@ src/                     orchestrator (runs inside the container)
                          abort.ts (cancel/timeouts), mask.ts (observation redaction), expect.ts (spec.expect)
   agent/providers/       anthropic.ts, openai.ts (raw fetch, retries in http.ts), stub.ts, client.ts (shared base)
   postprocess/           timemap, zoom, chapters, duration, render, eventlog, params, cli
-  report/                report.json/md/html (escapeHtml everywhere)
+  report/                report.json/md/html (escapeHtml everywhere); types.ts (shared with ui/, types only)
   runner/                host daemon: token, request validation, manager (queue), docker (spawn, no shell),
                          state (private state dir, log redaction), http
   server/                control-plane API: api (routes only), run-store, runner-client, sse, static, files,
@@ -143,6 +143,7 @@ artifacts/               gitignored run outputs
 - `cap_drop: ALL` and `no-new-privileges` on the browser container break Chrome's sandboxed zygote (`sys_chroot` fails). Use Playwright's seccomp profile instead; the sandbox is on.
 - Playwright's profile verbatim lacks the syscalls modern `runc` needs (`openat2`, `clone3`, `close_range`, `faccessat2`, `mount_setattr`, …). On a Linux host with runc ≥ 1.5 and kernel ≥ 6.x the browser container dies before exec with `SIGSEGV` in `runc` init (`libpathrs`), and the orchestrator then fails with `bind-mount /proc/<pid>/ns/net -> /var/run/docker/netns/…: no such file or directory`. `docker/browser/seccomp_profile.json` is therefore Playwright's profile plus an appended block of the syscalls current Docker's default allows — all of them stock Docker permissions, not new capabilities.
 - Reproduce a profile problem without the suite: `docker run --rm --security-opt seccomp=./docker/browser/seccomp_profile.json alpine sh -c true`.
+- Managed policies (`docker/browser/policies.json`) keep the "Save password?" bubble off the recording. Create their directory before `COPY --chmod=0644`: COPY gives a directory it creates the file's mode, and Chrome then ignores the policies without a word.
 - WebGL is `null` under `--disable-gpu`. `CHROME_WEBGL=1` needs `--use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist --disable-gpu-sandbox`.
 
 **Playwright and ffmpeg**
@@ -180,6 +181,7 @@ artifacts/               gitignored run outputs
 **Control plane**
 
 - `POST /api/runs` requires an `Origin` header matching the UI host AND a JSON/multipart content type (CSRF guard); scripts must send `Origin: http://127.0.0.1:7070`.
+- `Content-Security-Policy: sandbox` on a video breaks opening it directly: the player's document gets an opaque origin, where `media-src 'self'` matches nothing.
 - `docker compose ... build/down` interpolates env for every service — pass dummy RUN_ID/TEST_FILE/AGENT_MODEL/AGENT_EGRESS_HOSTS for teardown or service builds.
 - The run pair's compose is invoked by the runner; UI POSTs create request dirs the runner validates and launches. Never let the UI container have the Docker socket.
 

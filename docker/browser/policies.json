@@ -1,0 +1,12 @@
+{
+  "PasswordManagerEnabled": false,
+  "PasswordLeakDetectionEnabled": false,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "BrowserSignin": 0,
+  "SyncDisabled": true,
+  "SearchSuggestEnabled": false,
+  "MetricsReportingEnabled": false,
+  "TranslateEnabled": false,
+  "PromotionsEnabled": false
+}

@@ -34,12 +34,13 @@ export async function raceAbort<T>(work: Promise<T>, signal: AbortSignal | undef
   }
 }
 
-/** Polls `cancelled` and aborts `ctl` with RunCancelled once it is true. Returns the stop function. */
-export function watchCancel(ctl: AbortController, cancelled: () => boolean, intervalMs = 500): () => void {
+/** Polls `reason` and aborts `ctl` with RunCancelled(reason) once there is one. Returns the stop function. */
+export function watchCancel(ctl: AbortController, reason: () => string | null, intervalMs = 500): () => void {
   const timer = setInterval(() => {
-    if (!cancelled()) return;
+    const why = reason();
+    if (why === null) return;
     clearInterval(timer);
-    ctl.abort(new RunCancelled());
+    ctl.abort(new RunCancelled(why));
   }, intervalMs);
   timer.unref();
   return () => clearInterval(timer);

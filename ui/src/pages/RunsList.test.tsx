@@ -59,6 +59,28 @@ describe('RunsList', () => {
     expect(new URLSearchParams(window.location.hash.split('?')[1]).get('q')).toBe('login');
   });
 
+  it('says when the runner does not answer', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ runs, runner_reachable: false }), { status: 200 })),
+    );
+    const v = render(<RunsList />);
+    await waitFor(() => expect(v.getByText(/The runner is not answering/)).toBeTruthy());
+  });
+
+  it('leaves errors out of the pass rate', async () => {
+    const mixed = ['PASSED', 'FAILED', 'ERROR', 'ERROR'].map((st, i) =>
+      row(`20261030-12000${i}-aaaa`, st, `r${i}`, 'stub', 1, '2026-10-30T12:00:00Z'),
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ runs: mixed }), { status: 200 })),
+    );
+    const v = render(<RunsList />);
+    await waitFor(() => expect(titles(v.container)).toHaveLength(4));
+    expect(v.getByText('Pass rate').parentElement?.textContent).toContain('50%');
+  });
+
   it('stat tiles filter by status group', async () => {
     const v = render(<RunsList />);
     await waitFor(() => expect(titles(v.container)).toHaveLength(3));

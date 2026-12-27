@@ -3,7 +3,7 @@ import { performance } from 'node:perf_hooks';
 import { redact } from './secrets.ts';
 
 export type Status = 'PASSED' | 'FAILED';
-export type RunStatus = Status | 'UNVERIFIED' | 'CANCELLED';
+export type RunStatus = Status | 'UNVERIFIED' | 'CANCELLED' | 'ERROR';
 export type Size = { width: number; height: number };
 export type Point = { x: number; y: number };
 export type Box = { x: number; y: number; width: number; height: number };

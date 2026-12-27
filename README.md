@@ -115,7 +115,7 @@ Results land in `artifacts/<run_id>/`:
 | `agent/transcript.jsonl` | model transcript |
 | `logs/proxy-access.log` | egress log |
 
-Exit codes: `0` passed, `1` failed, `2` harness error, `3` unverified, `4` cancelled.
+Exit codes: `0` passed, `1` failed, `2` error (setup, harness or post-processing; no verdict on the site), `3` unverified, `4` cancelled.
 
 ## Continuous Integration
 

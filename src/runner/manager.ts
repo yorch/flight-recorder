@@ -178,7 +178,10 @@ export class RunManager {
         else this.finish(t, 'cancelled', 'The runner restarted before this run could start.');
       } else if (!isFinished(rec)) {
         this.log(`run ${rec.run_id} was interrupted by a runner restart`);
-        this.finish(t, rec.cancel_requested ? 'cancelled' : 'exited', rec.error ?? 'The runner stopped while this run was in progress.');
+        const why = rec.error ?? 'The runner stopped while this run was in progress.';
+        // Its orchestrator may still be alive: removing the containers ends it, and its run.json should say why.
+        if (rec.needs_down && !rec.cancel_requested) this.requestStop(t, why);
+        this.finish(t, rec.cancel_requested ? 'cancelled' : 'exited', why);
       }
       if (rec.needs_down) {
         this.active += 1;
@@ -205,21 +208,25 @@ export class RunManager {
       t.startAbort.abort();
       return 'cancelling';
     }
-    let grace = this.opts.cancelGraceMs ?? 30_000;
-    try {
-      const control = path.join(t.rec.dir, 'control');
-      if (!fs.lstatSync(control).isDirectory()) throw new Error('control is not a directory');
-      fs.writeFileSync(path.join(control, 'cancel'), '', { flag: 'wx' }); // exclusive: never follows a planted link
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-        this.log(`run ${runId}: could not write control/cancel, stopping its containers now: ${String(err)}`);
-        grace = 0;
-      }
-    }
+    const grace = this.requestStop(t, t.rec.error ?? '') ? (this.opts.cancelGraceMs ?? 30_000) : 0;
     t.forceTimer = setTimeout(() => {
       t.forced = this.compose(t, ['down', '-v', '--remove-orphans']).catch(() => {}); // unblocks `docker wait`; lifecycle() tears down properly
     }, grace);
     return 'cancelling';
+  }
+
+  /** Asks the orchestrator to stop; `why` ends up in run.json (empty: the user cancelled). False when it cannot be asked. */
+  private requestStop(t: Tracked, why: string): boolean {
+    try {
+      const control = path.join(t.rec.dir, 'control');
+      if (!fs.lstatSync(control).isDirectory()) throw new Error('control is not a directory');
+      fs.writeFileSync(path.join(control, 'cancel'), why, { flag: 'wx' }); // exclusive: never follows a planted link
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return true;
+      this.log(`run ${t.rec.run_id}: could not write control/cancel, stopping its containers now: ${String(err)}`);
+      return false;
+    }
   }
 
   /** Runner shutdown: cancel everything in flight and wait for the lifecycles to settle. */

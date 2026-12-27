@@ -20,6 +20,7 @@ coveragePathIgnorePatterns = [
   # Types only: bun instruments executable code, so this never appears and the
   # gate would otherwise report it as missing.
   'src/agent/contract.ts',
+  'src/report/types.ts',
   # CLI glue, exercised by CI itself, not by unit tests:
   # coverage gate, and the site's doc generator + link checker.
   'scripts/coverage-gate.ts',

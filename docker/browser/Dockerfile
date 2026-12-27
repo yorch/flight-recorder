@@ -21,8 +21,12 @@ RUN curl -fsSL https://dl.google.com/linux/linux_signing_key.pub \
 
 # /tmp/.X11-unix is pre-created so the shared named volume inherits the sticky, world-writable mode
 RUN useradd -m -s /bin/bash automation \
-    && install -d -m 1777 /tmp/.X11-unix
+    && install -d -m 1777 /tmp/.X11-unix \
+    && mkdir -p /etc/opt/chrome/policies/managed
 
+# No password bubbles over the recording, and no calls home for features a test run never uses.
+# The directory exists already: COPY would create it with the file's mode, and Chrome could not enter it.
+COPY --chmod=0644 policies.json /etc/opt/chrome/policies/managed/flight-recorder.json
 COPY supervisord.conf /etc/supervisor/supervisord.conf
 COPY --chmod=0755 wait-for-x start-chrome /usr/local/bin/
 

@@ -8,7 +8,7 @@ import { imageToScreen } from '../../src/agent/coords.ts';
 import { StubClient } from '../../src/agent/providers/stub.ts';
 import { computeVerdict, exitCode } from '../../src/agent/verdict.ts';
 import { isAllowedOrigin, loadConfig, parseTestSpec } from '../../src/config.ts';
-import { parseAccessLogLine, summarizeAccessLog, targetHostPort } from '../../src/egress.ts';
+import { markBackground, parseAccessLogLine, summarizeAccessLog, targetHostPort } from '../../src/egress.ts';
 import { clampToScreen } from '../../src/geometry.ts';
 import { _resetSecrets, loadSecrets, redact, resolvePlaceholders, SecretBindingError } from '../../src/secrets.ts';
 
@@ -20,30 +20,53 @@ const must = <T>(v: T | null | undefined): NonNullable<T> => {
 };
 
 describe('computeVerdict (§6.4 table)', () => {
-  const rows: [Parameters<typeof computeVerdict>[0], ReturnType<typeof computeVerdict>][] = [
-    [{ claimed: 'FAILED', assertionFailed: false, expectResults: null, harnessError: false, budgetExceeded: false }, 'FAILED'],
-    [{ claimed: 'FAILED', assertionFailed: true, expectResults: [true], harnessError: false, budgetExceeded: false }, 'FAILED'],
-    [{ claimed: 'PASSED', assertionFailed: true, expectResults: [true], harnessError: false, budgetExceeded: false }, 'FAILED'],
-    [{ claimed: 'PASSED', assertionFailed: false, expectResults: [true, true], harnessError: false, budgetExceeded: false }, 'PASSED'],
-    [{ claimed: 'PASSED', assertionFailed: false, expectResults: [true, false], harnessError: false, budgetExceeded: false }, 'FAILED'],
-    [{ claimed: 'PASSED', assertionFailed: false, expectResults: null, harnessError: false, budgetExceeded: false }, 'UNVERIFIED'],
-    [{ claimed: 'PASSED', assertionFailed: false, expectResults: [], harnessError: false, budgetExceeded: false }, 'PASSED'],
-    [{ claimed: 'PASSED', assertionFailed: false, expectResults: [true], harnessError: true, budgetExceeded: false }, 'FAILED'],
-    [{ claimed: 'PASSED', assertionFailed: false, expectResults: [true], harnessError: false, budgetExceeded: true }, 'FAILED'],
+  const ok = { check: 'a', passed: true, error: null };
+  const bad = { check: 'heading "Welcome" is visible', passed: false, error: 'Expected heading "Welcome" to be visible' };
+  const base: Parameters<typeof computeVerdict>[0] = {
+    claimed: 'PASSED',
+    summary: 'All good',
+    agentFinished: true,
+    assertionFailed: false,
+    expectResults: [ok],
+    budgetExceeded: false,
+  };
+  const rows: [string, Partial<Parameters<typeof computeVerdict>[0]>, string, RegExp][] = [
+    ['all expectations hold', { expectResults: [ok, ok] }, 'PASSED', /^All good$/],
+    ['no expectation to check', { expectResults: [] }, 'PASSED', /^All good$/],
+    ['expect absent', { expectResults: null }, 'UNVERIFIED', /no expected result \(`expect`\)/],
+    [
+      'one expectation fails',
+      { expectResults: [ok, bad] },
+      'FAILED',
+      /^Expectation not met: heading "Welcome" is visible \(Expected .*\)\.?$/,
+    ],
+    ['the agent gives up', { claimed: 'FAILED', summary: 'No button' }, 'FAILED', /^The agent reported failure: No button\.$/],
+    ['the harness stops the agent', { claimed: 'FAILED', agentFinished: false, summary: 'Gave up' }, 'FAILED', /^Gave up\.$/],
+    [
+      'a check fails',
+      { claimed: 'FAILED', agentFinished: false, assertionFailed: true, summary: 'x: y' },
+      'FAILED',
+      /^A check failed: x: y\.$/,
+    ],
+    ['a check fails despite a claim', { assertionFailed: true }, 'FAILED', /^A check failed/],
+    ['budget exceeded', { budgetExceeded: true, summary: 'timeout_s' }, 'FAILED', /^timeout_s\.$/],
   ];
-  rows.forEach(([input, want], i) => {
-    it(`row ${i} -> ${want}`, () => assert.equal(computeVerdict(input), want));
-  });
+  for (const [name, over, status, reason] of rows)
+    it(`${name} -> ${status}`, () => {
+      const v = computeVerdict({ ...base, ...over });
+      assert.equal(v.status, status);
+      assert.match(v.reason, reason);
+    });
 });
 
 describe('exitCode (§6.6)', () => {
   it('maps statuses', () => {
-    assert.equal(exitCode('PASSED', false), 0);
-    assert.equal(exitCode('FAILED', false), 1);
-    assert.equal(exitCode('UNVERIFIED', false), 3);
-    assert.equal(exitCode('CANCELLED', false), 4);
+    assert.equal(exitCode('PASSED'), 0);
+    assert.equal(exitCode('FAILED'), 1);
+    assert.equal(exitCode('UNVERIFIED'), 3);
+    assert.equal(exitCode('CANCELLED'), 4);
+    assert.equal(exitCode('ERROR'), 2);
   });
-  it('harness error wins', () => assert.equal(exitCode('PASSED', true), 2));
 });
 
 describe('Budget', () => {
@@ -198,6 +221,18 @@ describe('egress', () => {
     const bad = { ...connect, url: 'http://[' };
     assert.equal(targetHostPort(bad), 'http://[');
   });
+  it("marks a denied host as background only when it is Chrome's own and no page asked for it", () => {
+    const denied = ['www.google.com:443', 'accounts.google.com:443', 'evil.test:80', 'x.www.google.com:443'].map((host) => ({
+      host,
+      count: 1,
+    }));
+    const marked = markBackground({ allowed: 0, denied }, new Set(['www.google.com:443']));
+    assert.deepEqual(
+      marked.denied.map((d) => d.background ?? false),
+      [false, true, false, false],
+    );
+  });
+
   it('summarizes allowed and denied grouped by host', () => {
     const s = summarizeAccessLog(LINES);
     assert.equal(s.allowed, 4);

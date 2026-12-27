@@ -21,11 +21,14 @@ export interface ServerDeps {
   allowedHosts: () => string[];
   runner: RunnerClient;
   sse?: SseTiming; // injectable for tests
+  watchMs?: number; // how often to look for runs that ended while nobody had the console open; off by default
 }
 
 /** §16.2 routing: guards, then one handler per route. The work lives in the sibling modules. */
 export function createApiHandler(deps: ServerDeps) {
   const store = createRunStore(deps);
+  // Listing records how a run ended (ended.json), which must happen before the runner can go away.
+  if (deps.watchMs) setInterval(() => void store.list().catch(() => {}), deps.watchMs).unref();
 
   const createRun = async (req: IncomingMessage) => {
     const { form, files } = await parseRunForm(req);
@@ -111,7 +114,7 @@ export function createApiHandler(deps: ServerDeps) {
       throw new HttpError(400, 'invalid request URL');
     }
 
-    if (p === '/api/runs') return get ? json(res, 200, { runs: await store.list() }) : json(res, 201, await createRun(req));
+    if (p === '/api/runs') return get ? json(res, 200, await store.list()) : json(res, 201, await createRun(req));
     if (p === '/api/models' && get) return json(res, 200, { models: models() });
     if (p === '/api/secrets' && get) return json(res, 200, { secrets: secretNames() });
     if (p === '/api/health' && get) return json(res, 200, { ok: true });

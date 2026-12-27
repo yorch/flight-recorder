@@ -31,11 +31,11 @@ describe('raceAbort / watchCancel', () => {
     assert.equal(signal.aborted, false);
   });
   it('aborts once the cancel marker appears', async () => {
-    let asked = false;
+    let asked: string | null = null;
     const ctl = new AbortController();
     const stop = watchCancel(ctl, () => asked, 5);
-    asked = true;
-    await assert.rejects(raceAbort(never(), ctl.signal), RunCancelled);
+    asked = 'The runner was stopped.';
+    await assert.rejects(raceAbort(never(), ctl.signal), { constructor: RunCancelled, message: 'The runner was stopped.' });
     stop();
   });
 });

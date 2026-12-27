@@ -111,8 +111,8 @@ describe('setChaptersVerdict', () => {
     assert.deepEqual(fs.readdirSync(dir), []);
     const file = path.join(dir, 'chapters.json');
     fs.writeFileSync(file, JSON.stringify({ run_id: 'r', status: 'PASSED', summary: 'ok', chapters: [] }));
-    setChaptersVerdict(dir, 'FAILED', 'Harness error: could not read proxy access log');
+    setChaptersVerdict(dir, 'ERROR', 'Harness error: could not read proxy access log');
     const after = JSON.parse(fs.readFileSync(file, 'utf8'));
-    assert.deepEqual(after, { run_id: 'r', status: 'FAILED', summary: 'Harness error: could not read proxy access log', chapters: [] });
+    assert.deepEqual(after, { run_id: 'r', status: 'ERROR', summary: 'Harness error: could not read proxy access log', chapters: [] });
   });
 });

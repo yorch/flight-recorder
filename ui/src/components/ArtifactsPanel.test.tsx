@@ -1,6 +1,21 @@
 import { cleanup, render } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ArtifactsPanel } from './ArtifactsPanel.tsx';
+import { ArtifactsPanel, EgressPanel } from './ArtifactsPanel.tsx';
+
+describe('EgressPanel', () => {
+  afterEach(cleanup);
+
+  it("counts Chrome's own blocked traffic apart from the tested pages'", () => {
+    const own = { host: 'www.google.com:443', count: 9, background: true as const };
+    const v = render(<EgressPanel egress={{ allowed: 4, denied: [{ host: 'evil.test:80', count: 2 }, own] }} />);
+    expect(v.getByText('4 allowed · 2 blocked')).toBeTruthy();
+    expect(v.getByRole('table').textContent).not.toContain('google');
+    expect(v.getByText('9 blocked requests by Chrome itself')).toBeTruthy();
+    cleanup();
+    const quiet = render(<EgressPanel egress={{ allowed: 4, denied: [own] }} />);
+    expect(quiet.queryByRole('table')).toBeNull();
+  });
+});
 
 describe('ArtifactsPanel', () => {
   afterEach(cleanup);

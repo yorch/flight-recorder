@@ -59,8 +59,26 @@ export function VerdictPanel({ runId, report, run }: { runId: string; report: Re
       <div className="verdict-status" data-testid="verdict">
         <span className="verdict-word">{report.status}</span>
         <p className="verdict-summary">{report.summary}</p>
+        {report.agent_summary && report.agent_summary !== report.summary && (
+          <p className="hint" data-testid="agent-claim">
+            The agent's own summary: “{report.agent_summary}”
+          </p>
+        )}
       </div>
       <div className="verdict-body">
+        {report.expectations && report.expectations.length > 0 && (
+          <div className="conclusions" data-testid="expectations">
+            <h3>Expected results</h3>
+            <ul className="checks">
+              {report.expectations.map((e) => (
+                <li key={e.check}>
+                  <Tag value={e.passed ? 'PASSED' : 'FAILED'} /> {e.check}
+                  {e.error && <span className="hint"> — {e.error}</span>}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <dl className="verdict-stats">
           <div data-tone={s.criteria && s.met === s.criteria ? 'ok' : s.criteria ? 'bad' : 'idle'}>
             <dt>Criteria met</dt>

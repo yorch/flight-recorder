@@ -5,10 +5,18 @@ import type { Expectation } from './config.ts';
 import type { Cursor } from './cursor.ts';
 import type { ActionKind, ActionMode, EventLog, Point, Size, Status } from './events.ts';
 import { clampToScreen } from './geometry.ts';
-import { expandForCheck, expandForUrlCheck } from './secrets.ts';
+import type { ExpectResult } from './report/types.ts';
+import { expandForCheck, expandForUrlCheck, redact } from './secrets.ts';
 import { DialogOpened, type Session } from './session.ts';
 
-export class AssertionFailure extends Error {}
+export class AssertionFailure extends Error {
+  /** What was there instead. */
+  readonly seen: string;
+  constructor(message: string, seen = message) {
+    super(message);
+    this.seen = seen;
+  }
+}
 
 /**
  * `page.goto` resolves on any HTTP response, so an error page (including Squid's own
@@ -42,17 +50,25 @@ async function waitVisible(el: Locator, what: string, timeoutMs: number): Promis
   try {
     await el.waitFor({ state: 'visible', timeout: timeoutMs });
   } catch (err) {
-    if (err instanceof errors.TimeoutError) throw new AssertionFailure(`Expected ${what} to be visible`);
+    if (err instanceof errors.TimeoutError) throw new AssertionFailure(`Expected ${what} to be visible`, 'it did not appear');
     throw err;
   }
 }
 
+/** Page text for a message: redacted before it is cut, so no part of a secret survives. */
+const excerpt = (text: string): string => {
+  const t = redact(text).replace(/\s+/g, ' ').trim();
+  return t.length > 200 ? `${t.slice(0, 200)}…` : t;
+};
+
 async function waitText(el: Locator, what: string, contains: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
+  let seen: string | null = null;
   try {
     for (;;) {
       // biome-ignore lint/performance/useDomNodeTextContent: innerText is the visible text the spec requires
       const text = await el.innerText({ timeout: Math.max(1, deadline - Date.now()) });
+      seen = text;
       if (text.includes(contains) && (await el.isVisible())) return;
       if (Date.now() >= deadline) break;
       await sleep(POLL_MS);
@@ -60,42 +76,55 @@ async function waitText(el: Locator, what: string, contains: string, timeoutMs: 
   } catch (err) {
     if (!(err instanceof errors.TimeoutError)) throw err;
   }
-  throw new AssertionFailure(`Expected ${what} to contain "${contains}"`);
+  const got = seen === null ? 'it did not appear' : `it says "${excerpt(seen)}"`;
+  throw new AssertionFailure(`Expected ${what} to contain "${contains}", but ${got}`, got);
 }
 
+/** `matches` may hold {{secret:NAME}}; the message keeps it, because redact() would not find an escaped value. */
 async function waitUrl(session: Session, matches: string, timeoutMs: number): Promise<void> {
+  const pattern = expandForUrlCheck(matches);
   const deadline = Date.now() + timeoutMs;
   for (let tested: string | null = null; ; await sleep(POLL_MS)) {
     const url = session.page.url();
-    if (url !== tested && testRegex(matches, url)) return;
+    if (url !== tested && testRegex(pattern, url)) return;
     tested = url;
-    if (Date.now() >= deadline) throw new AssertionFailure(`Expected URL to match ${matches}, got ${url}`);
+    if (Date.now() >= deadline) throw new AssertionFailure(`Expected URL to match ${matches}, got ${url}`, `it is ${url}`);
   }
 }
 
+/** An expectation in words, with {{secret:NAME}} placeholders as written. */
+export const describeExpectation = (e: Expectation): string => {
+  if (e.kind === 'url') return `URL matches ${e.matches}`;
+  return e.kind === 'visible' ? `${e.role} "${e.name}" is visible` : `${e.role} "${e.name}" contains "${e.contains}"`;
+};
+
 /**
  * Evaluates one `spec.expect` entry (§6.4) with the same waits as the assert_* actions; {{secret:NAME}} stands
- * for the real value. False when it cannot be evaluated; rejects only with the signal's reason.
+ * for the real value. One that cannot be evaluated has failed; rejects only with the signal's reason.
  */
 export async function checkExpectation(
   session: Session,
   e: Expectation,
   { timeoutMs = ASSERT_TIMEOUT_MS, signal }: { timeoutMs?: number; signal?: AbortSignal } = {},
-): Promise<boolean> {
+): Promise<ExpectResult> {
+  const result = { check: describeExpectation(e), passed: true, error: null };
   try {
     if (e.kind === 'url') {
-      await raceAbort(waitUrl(session, expandForUrlCheck(e.matches), timeoutMs), signal);
-      return true;
+      await raceAbort(waitUrl(session, e.matches, timeoutMs), signal);
+      return result;
     }
     const what = `${e.role} "${e.name}"`;
     const el = byRole(session.page, e.role, expandForCheck(e.name));
     const check = () =>
       e.kind === 'visible' ? waitVisible(el, what, timeoutMs) : waitText(el, what, expandForCheck(e.contains), timeoutMs);
     await session.guard(check, { ms: timeoutMs + 1_000, signal });
-    return true;
-  } catch {
+    return result;
+  } catch (err) {
     signal?.throwIfAborted();
-    return false;
+    const error = redact(err instanceof AssertionFailure ? err.seen : err instanceof Error ? err.message : String(err))
+      .split('\n')[0]
+      .slice(0, 500);
+    return { ...result, passed: false, error };
   }
 }
 

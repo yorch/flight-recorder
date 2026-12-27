@@ -3,9 +3,10 @@
 // the server 403s anything else.
 
 import type { Evaluation, Plan } from '../../../src/agent/plan.ts';
+import type { EgressSummary, ExpectResult } from '../../../src/report/types.ts';
 
 // Type-only: the schema's own types, erased at build time (no server code in the bundle).
-export type { Evaluation, Plan };
+export type { EgressSummary, Evaluation, ExpectResult, Plan };
 
 export interface RunRow {
   run_id: string;
@@ -46,7 +47,7 @@ export interface RunJson {
   model?: string;
   steps?: number;
   tokens?: { input?: number; output?: number };
-  egress?: { allowed: number; denied: { host: string; count: number }[] } | null;
+  egress?: EgressSummary | null;
   durations?: { raw_s: number | null; final_s: number | null };
 }
 
@@ -73,13 +74,16 @@ export interface Report {
   title: string;
   status: string;
   summary: string;
+  /** What the agent claimed; absent in reports from older versions. */
+  agent_summary?: string | null;
+  expectations?: ExpectResult[] | null;
   model: string;
   start_url: string;
   instructions: string;
   timing: { started_at: string; ended_at: string };
   tokens: { input: number; output: number };
   chrome_version: string;
-  egress: { allowed: number; denied: { host: string; count: number }[] } | null;
+  egress: EgressSummary | null;
   plan: { title: string; steps: ReportStep[]; criteria: ReportCriterion[] } | null;
   issues: EvaluationIssue[];
   conclusions: string;
@@ -123,6 +127,7 @@ export interface RunDetail {
   /** Merged display status, as in the list rows. */
   display_status: string;
   terminal: boolean;
+  runner_reachable?: boolean;
   runner_state: string | null;
   runner_error: string | null;
   runner_exit_code: number | null;
