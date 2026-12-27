@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { Locator, Page } from 'playwright-core';
 import type { TestSpec } from '../config.ts';
 import type { EventLog, Size, Status } from '../events.ts';
+import { errorText } from '../http-util.ts';
 import type { InteractionEngine } from '../interaction.ts';
 import { AssertionFailure } from '../interaction.ts';
 import { expandForCheck, literalSecretIn, redact, redactDeep, resolvePlaceholders, SecretBindingError } from '../secrets.ts';
@@ -259,6 +260,13 @@ async function execute(ctx: AgentContext, stepId: string, action: AgentAction): 
   }
 }
 
+/** The first line of an error, without Playwright's method name: what a person needs to know. */
+const plain = (err: unknown): string =>
+  errorText(err)
+    .split('\n')[0]
+    .replace(/^[a-zA-Z]+\.[a-zA-Z]+: /, '')
+    .slice(0, 300);
+
 export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
   const { log, model, spec, budget, signal } = ctx;
   const history: StepRecord[] = [];
@@ -268,6 +276,17 @@ export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
   let steps = 0;
   fs.mkdirSync(path.join(ctx.runDir, 'agent'), { recursive: true });
   const transcript = fs.createWriteStream(path.join(ctx.runDir, 'agent', 'transcript.jsonl'), { flags: 'wx' });
+
+  /** The harness ends the run: the plan step it was in failed, and the report says why. */
+  const stop = (summary: string, steps: number, more: Partial<AgentOutcome> = {}): AgentOutcome => {
+    if (currentPlanStep) {
+      if (ctx.planStatus) ctx.planStatus[currentPlanStep] = 'FAILED';
+      ctx.stepNotes[currentPlanStep] = summary;
+    }
+    return { claimed: 'FAILED', summary, steps, ...more };
+  };
+  const giveUp = (last: string, steps: number) =>
+    stop(redact(`Gave up after ${failures} failed actions in a row. The last one${last}`), steps);
 
   try {
     for (let n = 1; n <= (spec.max_steps ?? 40); n++) {
@@ -330,8 +349,9 @@ export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
       budget.check(); // the turn that crosses a limit does not count, not even a done
 
       if (!parsed.success) {
-        history.push({ step_id: stepId, result: 'FAILED', error: redact(`Invalid action: ${reply.error ?? parsed.error.message}`) });
-        if (++failures >= MAX_CONSECUTIVE_FAILURES) return { claimed: 'FAILED', summary: 'Agent produced invalid actions', steps: n };
+        const why = reply.error ?? errorText(parsed.error);
+        history.push({ step_id: stepId, result: 'FAILED', error: redact(`Invalid action: ${why}`) });
+        if (++failures >= MAX_CONSECUTIVE_FAILURES) return giveUp(` was not a valid action: ${why}`, n);
         continue;
       }
       const { action } = parsed.data;
@@ -356,7 +376,7 @@ export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
       }
       if (ctx.plan && !('plan_step' in action && action.plan_step !== null)) {
         history.push({ step_id: stepId, action, result: 'FAILED', error: 'Action missing plan_step (required when a plan exists)' });
-        if (++failures >= MAX_CONSECUTIVE_FAILURES) return { claimed: 'FAILED', summary: 'Agent produced invalid actions', steps: n };
+        if (++failures >= MAX_CONSECUTIVE_FAILURES) return giveUp(`, "${action.label}", did not name its plan step`, n);
         continue;
       }
       const ps = 'plan_step' in action ? action.plan_step : null;
@@ -378,12 +398,10 @@ export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
         // Only a check that ran and failed fails the run; an unusable one goes back to the agent.
         if (err instanceof AssertionFailure) {
           record(false);
-          return { claimed: 'FAILED', summary: redact(`${action.label}: ${err.message}`), assertionFailed: true, steps: n };
+          return stop(redact(`${action.label}: ${err.message}`), n, { assertionFailed: true });
         }
         history.push({ step_id: stepId, action, result: 'FAILED', error: redact(String(err)) });
-        if (++failures >= MAX_CONSECUTIVE_FAILURES) {
-          return { claimed: 'FAILED', summary: `Gave up after ${failures} consecutive failed actions`, steps: n };
-        }
+        if (++failures >= MAX_CONSECUTIVE_FAILURES) return giveUp(`, "${action.label}", failed: ${plain(err)}`, n);
       }
     }
     return { claimed: 'FAILED', summary: 'Step budget exhausted', steps: spec.max_steps ?? 40 };

@@ -36,6 +36,8 @@ export interface VerifyOptions {
   aud: string;
   now?: number; // ms since epoch; injectable for tests
   leewayS?: number;
+  /** Told why an assertion was refused. The text never contains anything from the assertion. */
+  onReject?: (reason: string) => void;
 }
 
 const b64url = (s: string): Buffer => Buffer.from(s.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
@@ -99,8 +101,12 @@ export function createJwksCache(load: () => Promise<Jwks>, now: () => number = D
 
 /** Verifies an Access assertion. Returns the claims on success, null on any failure. */
 export function verifyAccessJwt(token: string, jwks: Jwks, opts: VerifyOptions): AccessClaims | null {
+  const no = (reason: string): null => {
+    opts.onReject?.(reason);
+    return null;
+  };
   const parts = token.split('.');
-  if (parts.length !== 3) return null;
+  if (parts.length !== 3) return no('it is not a JWT');
   const [rawHeader, rawPayload, rawSig] = parts;
 
   let header: { alg?: string; kid?: string };
@@ -109,27 +115,27 @@ export function verifyAccessJwt(token: string, jwks: Jwks, opts: VerifyOptions):
     header = JSON.parse(b64url(rawHeader).toString('utf8')) as { alg?: string; kid?: string };
     claims = JSON.parse(b64url(rawPayload).toString('utf8')) as AccessClaims;
   } catch {
-    return null;
+    return no('it is not a JWT');
   }
-  if (header.alg !== 'RS256' || !header.kid) return null;
+  if (header.alg !== 'RS256' || !header.kid) return no('it is not signed with RS256');
 
   const key = jwks.keys.find((k) => k.kid === header.kid && k.kty === 'RSA');
   const pub = key ? publicKeyOf(key) : null;
-  if (!pub) return null;
+  if (!pub) return no("its key is not one of the team's keys (check GATE_ACCESS_TEAM_DOMAIN)");
 
   let signed = false;
   try {
     signed = crypto.verify('RSA-SHA256', Buffer.from(`${rawHeader}.${rawPayload}`), pub, b64url(rawSig));
   } catch {
-    return null;
+    return no('its signature is wrong');
   }
-  if (!signed) return null;
+  if (!signed) return no('its signature is wrong');
 
   const nowS = Math.floor((opts.now ?? Date.now()) / 1000);
   const leeway = opts.leewayS ?? 60;
-  if (typeof claims.exp !== 'number' || claims.exp + leeway < nowS) return null;
-  if (typeof claims.nbf === 'number' && claims.nbf - leeway > nowS) return null;
-  if (claims.iss !== `https://${opts.teamDomain}`) return null;
+  if (typeof claims.exp !== 'number' || claims.exp + leeway < nowS) return no('it has expired, or has no expiry');
+  if (typeof claims.nbf === 'number' && claims.nbf - leeway > nowS) return no("it is not valid yet (check this machine's clock)");
+  if (claims.iss !== `https://${opts.teamDomain}`) return no('it comes from another team (check GATE_ACCESS_TEAM_DOMAIN)');
   const audOk = Array.isArray(claims.aud) ? claims.aud.includes(opts.aud) : claims.aud === opts.aud;
-  return audOk ? claims : null;
+  return audOk ? claims : no('it is for another application (check GATE_ACCESS_AUD)');
 }

@@ -7,16 +7,18 @@ import { isReservedSecret } from './reserved-secrets.ts';
 const ORIGIN_RE = /^(https?):\/\/([^/:]+)(:([0-9]+))?\/?$/;
 const HOST_RE = /^(\*\.)?[A-Za-z0-9.-]+(:[0-9]{1,5})?$/;
 const HOST_PART_RE = /^(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$/;
+const isValidPort = (p: string | undefined): boolean => p === undefined || (Number(p) >= 1 && Number(p) <= 65535);
 
 const isValidOrigin = (o: string): boolean => {
   const m = ORIGIN_RE.exec(o);
   if (!m) return false;
-  return HOST_PART_RE.test(m[2]);
+  return HOST_PART_RE.test(m[2]) && isValidPort(m[4]);
 };
 
 const isValidHostEntry = (h: string): boolean => {
   if (!HOST_RE.test(h)) return false;
-  return HOST_PART_RE.test(h.replace(/:[0-9]{1,5}$/, ''));
+  const [host, port] = h.split(':');
+  return HOST_PART_RE.test(host) && isValidPort(port);
 };
 
 const isRegex = (s: string): boolean => {
@@ -59,7 +61,9 @@ export const TestSpecSchema = z.strictObject({
   start_url: z.string().min(1),
   goal: z.string(),
   allowed_origins: z.array(origin('invalid allowed_origins entry')).min(1).optional(),
-  allowed_hosts: z.array(z.string().refine(isValidHostEntry, { error: 'invalid allowed_hosts entry' })).optional(),
+  allowed_hosts: z
+    .array(z.string().refine(isValidHostEntry, { error: 'invalid allowed_hosts entry (use host or host:port, port 1-65535)' }))
+    .optional(),
   expect: z.array(ExpectationSchema).min(1).optional(),
   secrets: z.record(secretName, SecretBindingSchema).optional(),
   assets: z.array(z.string().min(1)).max(20).optional(),

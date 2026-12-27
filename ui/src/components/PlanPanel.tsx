@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { errorText, type Plan, type ReportStep } from '../lib/api.ts';
 import { readDraft, writeDraft } from '../lib/draft.ts';
 import { newRowId, planChanges, planProblems, renumber } from '../lib/planEdit.ts';
+import { countOf } from '../lib/status.ts';
 import { ConfirmDialog } from './Modal.tsx';
 import { Banner, Panel } from './Panel.tsx';
 import { Tag } from './StatusBadge.tsx';
@@ -29,6 +30,7 @@ export function PlanPanel({ runId, plan, reportSteps, liveSteps, currentStep, en
   const [error, setError] = useState<string | null>(null);
 
   const [confirmReject, setConfirmReject] = useState(false);
+  const title = useRef<HTMLInputElement | null>(null);
   const addStep = useRef<HTMLButtonElement | null>(null);
   const addCriterion = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
@@ -67,12 +69,18 @@ export function PlanPanel({ runId, plan, reportSteps, liveSteps, currentStep, en
       title={editable ? 'Plan · awaiting approval' : 'Plan'}
       testId="plan-panel"
       className={editable ? 'plan-panel editing' : 'plan-panel'}
-      meta={`${base.steps.length} steps · ${base.criteria.length} criteria`}
+      meta={`${countOf(base.steps.length, 'steps')} · ${countOf(base.criteria.length, 'criteria')}`}
     >
       {editable ? (
         <div className="field plan-title-field">
           <label htmlFor="plan-title">Plan title</label>
-          <input id="plan-title" className="plan-title" value={base.title} onChange={(e) => setDraft({ ...base, title: e.target.value })} />
+          <input
+            ref={title}
+            id="plan-title"
+            className="plan-title"
+            value={base.title}
+            onChange={(e) => setDraft({ ...base, title: e.target.value })}
+          />
         </div>
       ) : (
         <p className="plan-name">{base.title}</p>
@@ -82,11 +90,15 @@ export function PlanPanel({ runId, plan, reportSteps, liveSteps, currentStep, en
           Execution is paused. Edit the steps and success criteria, then approve to start the browser.
           {changes.length > 0 && (
             <>
-              <strong className="changes">
-                {' '}
-                {changes.length} {changes.length === 1 ? 'change' : 'changes'} to the agent’s plan.
-              </strong>{' '}
-              <button type="button" className="link-btn" onClick={() => setDraft(null)}>
+              <strong className="changes"> {countOf(changes.length, 'changes')} to the agent’s plan.</strong>{' '}
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => {
+                  setDraft(null);
+                  title.current?.focus(); // this button is about to go
+                }}
+              >
                 Reset to original
               </button>
             </>

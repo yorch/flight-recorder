@@ -1,4 +1,4 @@
-import type { RunRow } from '../lib/api.ts';
+import { type RunRow, SESSION_ENDED } from '../lib/api.ts';
 import type { Route } from '../lib/router.ts';
 import { useRuns } from '../lib/runsStore.ts';
 import { badgeOf, fmtAgo, isTerminalRow } from '../lib/status.ts';
@@ -88,7 +88,7 @@ export function Rail({ route, onHelp }: { route: Route; onHelp: () => void }) {
       <footer className="rail-foot">
         <span className="link-state" data-tone={error ? 'bad' : updatedAt ? 'ok' : 'idle'}>
           <span className="led" data-tone={error ? 'bad' : updatedAt ? 'ok' : 'idle'} aria-hidden="true" />
-          {error ? 'Server unreachable' : updatedAt ? 'Connected' : 'Connecting…'}
+          {error === SESSION_ENDED ? 'Signed out' : error ? 'Server unreachable' : updatedAt ? 'Connected' : 'Connecting…'}
         </span>
         <button type="button" className="btn ghost small" onClick={onHelp}>
           Shortcuts <kbd>?</kbd>

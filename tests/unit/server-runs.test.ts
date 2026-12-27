@@ -378,8 +378,17 @@ describe('form parsing', () => {
       );
     fail({ credentials: '{"name":"A"}' }, /^credentials: expected array/);
     fail({ max_steps: 'many' }, /^budgets\.max_steps: expected number/);
+    fail({ budgets: '{"max_step":3}' }, /^budgets: .*max_step/);
     fail({ title: 404 }, /^title: expected string/);
-    fail({ allowed_hosts: ['ok.test', 'bad host!'] }, /allowed_hosts\[1\]: invalid allowed_hosts entry \('bad host!'\)/);
+    fail({ allowed_hosts: ['ok.test', 'bad host!'] }, /allowed_hosts\[1\]: invalid allowed_hosts entry .*\('bad host!'\)/);
+    fail({ allowed_hosts: ['ok.test:99999'] }, /allowed_hosts\[0\]: invalid allowed_hosts entry/);
+    fail({ allowed_hosts: ['ok.test:0'] }, /allowed_hosts\[0\]: invalid allowed_hosts entry/);
+    fail({ allowed_origins: ['https://ok.test:0'] }, /allowed_origins\[1\]: invalid allowed_origins entry/);
+    fail({ reveiw_plan: true }, /^unknown field 'reveiw_plan' \(known: .*review_plan/);
+    fail({ credentials: [{ name: 'A', input_types: ['text'], origin: 'x' }] }, /^credentials\[0\]: .*origin/i);
+    fail({ start_url: 'http://me:hunter2@app.test/' }, /^start_url must not contain a user name or password/);
+    fail({ assets: ['hero.png'] }, /^no file was uploaded for asset 'hero\.png'/);
+    fail({ budgets: 7 }, /^budgets: expected object/);
   });
   it('extra origins add to the start origin', () => {
     const origins = (o: string[]) => buildSpec({ ...FORM, allowed_origins: o }).allowed_origins;

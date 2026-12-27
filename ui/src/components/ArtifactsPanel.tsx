@@ -1,6 +1,6 @@
 import type { RunJson } from '../lib/api.ts';
 import { artifactUrl } from '../lib/api.ts';
-import { blockedCounts, fmtBytes } from '../lib/status.ts';
+import { blockedCounts, countOf, fmtBytes, SHARE_NOTICE } from '../lib/status.ts';
 import { Panel } from './Panel.tsx';
 
 export const ARTIFACT_FILES: { file: string; what: string }[] = [
@@ -10,7 +10,7 @@ export const ARTIFACT_FILES: { file: string; what: string }[] = [
   { file: 'chapters.json', what: 'Chapters with pass/fail status' },
   { file: 'timemap.json', what: 'Raw-to-final time mapping' },
   { file: 'events.jsonl', what: 'Event timeline, one JSON object per line' },
-  { file: 'report.html', what: 'Standalone report' },
+  { file: 'report.html', what: 'Report page; keep it in the folder with the video and screenshots' },
   { file: 'report.md', what: 'Report as Markdown' },
   { file: 'report.json', what: 'Machine-readable report' },
   { file: 'run.json', what: 'Run result: verdict, steps, tokens, egress' },
@@ -78,7 +78,20 @@ export function ArtifactsPanel({ runId, files, terminal }: { runId: string; file
   const rows = [...known, ...files.filter((f) => !knownNames.has(f.file)).map((f) => ({ file: f.file, what: '' }))];
   const pending = ARTIFACT_FILES.length - known.length;
   return (
-    <Panel title="Artifacts" testId="artifacts" meta={`artifacts/${runId}/ · ${rows.length} files`}>
+    <Panel
+      title="Artifacts"
+      testId="artifacts"
+      meta={`artifacts/${runId}/ · ${countOf(rows.length, 'files')}`}
+      actions={
+        terminal &&
+        rows.length > 0 && (
+          <a className="btn small" href={`/api/runs/${runId}/evidence.zip`} download>
+            Download all (.zip)
+          </a>
+        )
+      }
+    >
+      {rows.length > 0 && <p className="hint">{SHARE_NOTICE}</p>}
       {rows.length === 0 ? (
         <p className="hint">No artifacts yet. Files appear here as the run writes them.</p>
       ) : (

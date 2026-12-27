@@ -156,8 +156,30 @@ describe('runAgent', () => {
 
   it('counts an unusable reply as an invalid action', async () => {
     const { outcome, seen } = await run([done], {}, {}, { raw: null, error: 'cut off' });
-    assert.equal(outcome.summary, 'Agent produced invalid actions');
+    assert.equal(outcome.summary, 'Gave up after 3 failed actions in a row. The last one was not a valid action: cut off');
     assert.match(seen[1].history[0].error ?? '', /cut off/);
+  });
+
+  it('says what the last failed action was and why, and marks its plan step', async () => {
+    const click = async () => {
+      throw new Error('locator.click: Timeout 960ms exceeded.\nCall log:\n  - waiting');
+    };
+    const planStatus = { p1: 'open' };
+    const { outcome, ctx } = await run([{ kind: 'click', ...base, label: 'Click Save', ref: 'e1' }], { planStatus }, { click });
+    assert.equal(
+      outcome.summary,
+      'Gave up after 3 failed actions in a row. The last one, "Click Save", failed: Timeout {{secret:PIN}}ms exceeded.',
+    );
+    assert.deepEqual([planStatus, ctx.stepNotes], [{ p1: 'FAILED' }, { p1: outcome.summary }]);
+  });
+
+  it('a failed check marks its plan step', async () => {
+    const assertVisible = async () => {
+      throw new AssertionFailure('Expected a heading');
+    };
+    const planStatus = { p1: 'open' };
+    await run([visible], { planStatus }, { assertVisible });
+    assert.equal(planStatus.p1, 'FAILED');
   });
 
   it('a done that crosses the token limit does not pass', async () => {

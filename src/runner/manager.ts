@@ -25,6 +25,7 @@ export interface ManagerOpts {
 }
 
 const DOWN_ATTEMPTS = 3;
+const CHROME_NOISE = /dbus|org\.freedesktop/i; // what a healthy Chrome complains about in a container without a desktop
 
 /** Creates `dir` with `mode`. A directory someone else owns is fine as long as it already has that mode. */
 function sharedDir(dir: string, mode: number): string {
@@ -352,8 +353,13 @@ export class RunManager {
       const last = this.redact(up.stderr).trim().split('\n').at(-1)?.slice(0, 300);
       error = `Docker could not start this run (exit code ${up.code})${last ? `: ${last}` : '.'}`;
     } else {
-      const logs = await this.compose(t, ['logs', '--no-color', '--tail', '200']).catch(() => null);
-      out = logs ? text(logs) : '';
+      // The orchestrator says why a run ended, so its lines come last, where the tail shown to people is cut.
+      const logs = async (tail: string, ...services: string[]) => {
+        const r = await this.compose(t, ['logs', '--no-color', '--tail', tail, ...services]).catch(() => null);
+        return r ? text(r).trimEnd() : '';
+      };
+      const others = (await logs('100', 'proxy', 'browser')).split('\n').filter((l) => !CHROME_NOISE.test(l));
+      out = `${[...others.slice(-40), await logs('200', 'orchestrator')].join('\n').trim()}\n`;
       if (code === 2) error = 'The test harness failed (exit code 2).';
       else if (code === null) error = 'Docker lost track of this run before it finished.';
       else if (code === 137) error = 'The run was killed (exit code 137), possibly because the machine ran out of memory.';

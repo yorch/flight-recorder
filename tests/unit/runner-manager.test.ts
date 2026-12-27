@@ -200,12 +200,14 @@ describe('RunManager errors (SRV-6, SRV-7)', () => {
   });
 
   it('saves the container logs of a failed run before removing the containers', async () => {
-    const h = harness({}, { logs: async () => ok('orchestrator | boom') });
+    const noise = 'browser | [1:1:ERROR:dbus/bus.cc(408)] Failed to connect to the bus\n'.repeat(200);
+    const logs: DockerExec = async (args) => ok(args.includes('orchestrator') ? 'orchestrator | boom' : `${noise}browser | crashed\n`);
+    const h = harness({}, { logs });
     h.submit(id(1));
     await h.end(id(1), 2);
     await until(() => h.state(id(1)) === 'exited', 'exited');
     assert.ok(h.calls.indexOf(`logs ${id(1)}`) < h.calls.indexOf(`down ${id(1)}`));
-    assert.match(h.m.status(id(1))?.log_tail ?? '', /boom/);
+    assert.equal(h.m.status(id(1))?.log_tail, 'browser | crashed\norchestrator | boom\n');
     assert.match(h.m.status(id(1))?.error ?? '', /harness failed/);
   });
 

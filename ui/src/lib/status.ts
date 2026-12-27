@@ -50,6 +50,9 @@ export function blockedCounts(e: EgressSummary | null | undefined): { page: numb
   return { page: sum(false), chrome: sum(true) };
 }
 
+export const SHARE_NOTICE =
+  'Check before you share: the video and screenshots show whatever was typed into visible fields, including a secret typed into a text field.';
+
 export const EXIT_HELP =
   'Process exit code: 0 passed, 1 failed, 2 error (setup or tool problem), 3 unverified, 4 cancelled. Anything else is an infrastructure failure.';
 
@@ -119,6 +122,7 @@ const TONES: Record<string, Tone> = {
   success: 'ok',
   '2xx': 'ok',
   failed: 'bad',
+  blocked: 'bad',
   not_met: 'bad',
   error: 'bad',
   high: 'bad',
@@ -163,6 +167,10 @@ export function fmtCount(n: number | null | undefined): string {
   if (a < 1_000_000) return `${(n / 1000).toFixed(a < 10_000 ? 1 : 0)}k`;
   return `${(n / 1_000_000).toFixed(1)}M`;
 }
+
+/** `1 step`, `2 steps`, `1 criterion`. */
+export const countOf = (n: number, noun: string): string =>
+  `${n} ${n !== 1 ? noun : noun === 'criteria' ? 'criterion' : noun.replace(/s$/, '')}`;
 
 export const fmtBytes = (n: number): string =>
   n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`;

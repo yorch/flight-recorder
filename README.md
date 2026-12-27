@@ -110,6 +110,37 @@ it. Every environment variable is listed in SPEC §10.
 Each run has a `network` preset: `limited` (default, the spec's allowlist), `offline`, or `full`. `full` still
 blocks private, loopback, link-local and cloud-metadata addresses unless the spec lists the host.
 
+### Writing a TestSpec
+
+Runs from the command line take a JSON file instead of the form. Put it under `tests/`, and name it relative to
+that folder:
+
+```json
+{
+  "name": "login",
+  "start_url": "https://staging.example.com/login",
+  "goal": "Sign in as the test user and open the dashboard.",
+  "allowed_hosts": ["static.example-cdn.com"],
+  "expect": [{ "kind": "url", "matches": "/dashboard$" }],
+  "secrets": {
+    "TEST_USER_PASSWORD": { "origins": ["https://staging.example.com"], "input_types": ["password"] }
+  }
+}
+```
+
+```bash
+scripts/run-test.sh specs/my-login.json anthropic/claude-opus-5-5   # reads tests/specs/my-login.json
+```
+
+- `expect` is what the harness checks at the end. Without it only the criteria of the plan can make a run pass.
+- `allowed_origins` are the sites the test may open (default: the start URL's); `allowed_hosts` are servers those
+  pages load from.
+- Each name under `secrets` is a file `secrets/<NAME>`, and says where its value may be typed. The goal names the
+  secret; the value never appears in the spec.
+
+Unknown keys are refused. SPEC §6.1 and §15.1 list every field. `POST /api/runs` takes the form's fields instead
+(SPEC §16.2).
+
 ### Exposing the console beyond localhost
 
 The console is localhost-only by design and the API has no user auth of its own (SPEC §16.2), so a public
@@ -120,12 +151,19 @@ node scripts/ui-gate.ts      # 127.0.0.1:7072 -> 127.0.0.1:7070, HTTP basic auth
 ```
 
 The password is generated into `secrets/UI_TOKEN` on first start (mode 0600) and the gate forwards `Host` and
-`Origin` unchanged, so the public hostname must be listed in `UI_ALLOWED_HOSTS` when the console starts. Put
+`Origin` unchanged, so the public hostname must be listed in `UI_ALLOWED_HOSTS` when the console starts, as a bare
+name when the tunnel is on port 443:
+
+```bash
+UI_ALLOWED_HOSTS=qa.example.com just up
+```
+
+Put
 Cloudflare Access in front of the hostname and the gate will accept a signed Access session instead of prompting
 for basic auth (one login, not two): set `GATE_ACCESS_TEAM_DOMAIN` and `GATE_ACCESS_AUD` — see AGENTS.md for the
 details. A Cloudflare Tunnel is only one option; any reverse proxy that authenticates works.
 
-Results land in `artifacts/<run_id>/`:
+Results land in `artifacts/<run_id>/` (the console also offers them as one zip):
 
 | File | Contents |
 |---|---|

@@ -3,6 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApiHandler } from './api.ts';
+import { parseAllowedHosts } from './guards.ts';
 import { httpRunnerClient } from './runner-client.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -25,10 +26,9 @@ const runnerToken = (): string => {
 if (!runnerToken()) console.log(`server: no RUNNER_TOKEN in ${secretsDir} yet — calls to the runner will fail until it exists`);
 
 let actualPort = PORT;
-const extraHosts = (process.env.UI_ALLOWED_HOSTS ?? '')
-  .split(',')
-  .map((h) => h.trim().toLowerCase())
-  .filter(Boolean);
+const extraHosts = parseAllowedHosts(process.env.UI_ALLOWED_HOSTS ?? '', (entry) =>
+  console.log(`server: ignoring '${entry}' in UI_ALLOWED_HOSTS: use a host name, or host:port`),
+);
 const handler = createApiHandler({
   dataDir,
   artifactsDir,

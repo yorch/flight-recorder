@@ -13,6 +13,8 @@ export interface NetworkEntry {
   status: number | null;
   ms: number | null;
   cached: boolean;
+  /** The egress proxy refused it under this run's network policy. */
+  blocked: boolean;
   error: string | null;
   headers_out: [string, string][];
   headers_in: [string, string][];
@@ -56,6 +58,7 @@ export function normalizeNetwork(raw: unknown): NetworkLog {
       status: num(e.status),
       ms: num(e.ms),
       cached: e.cached === true,
+      blocked: e.blocked === true,
       error: str(e.error),
       headers_out: headers(e.headers_out),
       headers_in: headers(e.headers_in),
@@ -74,17 +77,30 @@ export function domainOf(url: string): string {
   }
 }
 
-/** Filter bucket for a status: '2xx' … '5xx', 'failed' (error/no status), or 'pending'. */
-export function statusClass(e: Pick<NetworkEntry, 'status' | 'error'>): string {
+type Outcome = Pick<NetworkEntry, 'status' | 'error'> & { blocked?: boolean };
+
+/** Filter bucket for a status: '2xx' … '5xx', 'blocked' (run policy), 'failed' (error/no status), or 'pending'. */
+export function statusClass(e: Outcome): string {
+  if (e.blocked) return 'blocked';
   if (e.error) return 'failed';
   if (e.status === null) return 'pending';
   if (e.status === 0) return 'failed';
   return `${Math.floor(e.status / 100)}xx`;
 }
 
-/** Short outcome text: the error, else the proxy verdict, else 'cached'. */
-export const resultOf = (e: Pick<NetworkEntry, 'error' | 'squid_result' | 'cached'>): string =>
-  e.error ?? e.squid_result ?? (e.cached ? 'cached' : '');
+/** Neither answered normally nor still open. */
+export const isBad = (e: Outcome): boolean => Boolean(e.blocked || e.error) || (e.status ?? 0) >= 400;
+
+/** Why the proxy blocks a request, by the run's network preset (§2.4). */
+export function blockedReason(preset: string): string {
+  if (preset === 'offline') return 'Blocked by run policy: the network is off for this run';
+  if (preset === 'full') return 'Blocked by run policy: a private address that this run does not list';
+  return "Blocked by run policy: not on this run's allowlist";
+}
+
+/** Short outcome text: the policy, else the error, else the proxy verdict, else 'cached'. */
+export const resultOf = (e: Pick<NetworkEntry, 'error' | 'squid_result' | 'cached'> & { blocked?: boolean }, preset = 'limited'): string =>
+  e.blocked ? blockedReason(preset) : (e.error ?? e.squid_result ?? (e.cached ? 'cached' : ''));
 
 export const SOURCE_NOTE: Record<NetworkSource, string | null> = {
   cdp: null,

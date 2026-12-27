@@ -251,6 +251,7 @@ describe('RunDetailPage', () => {
     expect(panel.contains(approve)).toBe(true);
     await act(async () => fireEvent.click(approve));
     expect(posts).toContain(`/api/runs/${ID}/approve`);
+    expect(document.activeElement?.tagName).toBe('H1');
   });
 
   it('terminal run: verdict, conclusions, video + chapters visible; gallery and timeline mounted', async () => {
@@ -319,13 +320,17 @@ describe('RunDetailPage', () => {
     await act(async () => fireEvent.click(v.getByTestId('confirm-action')));
     expect(posts).toEqual([`/api/runs/${ID}/cancel`]);
     expect(button('Cancelling…').disabled).toBe(true);
+    expect(document.activeElement?.tagName).toBe('H1');
+    expect(v.getByText(/Stopping the run/).closest('[role="status"]')).not.toBeNull();
   });
 
   it('reject asks first; the approval time limit is shown', async () => {
-    const posts = stubApi({ ...awaitingRun, spec: { approval_timeout_s: 600 } });
+    const posts = stubApi({ ...awaitingRun, spec: { approval_timeout_s: 600, goal: 'Post a blog', start_url: 'http://app.test/x' } });
     const v = render(<RunDetailPage id={ID} />);
     await waitFor(() => expect(one(v.container, 'plan-panel')).toBeTruthy());
     expect(v.container.textContent).toMatch(/Time left: (9m \d\ds|10m 00s)/);
+    expect(one(v.container, 'test-brief').hasAttribute('open')).toBe(true);
+    expect(one(v.container, 'test-brief').textContent).toMatch(/Post a blog.*http:\/\/app\.test\/x/);
     expect(v.queryByText('Browser feed')).toBeNull();
     fireEvent.click(button('Reject plan'));
     expect(posts).toEqual([]);
@@ -343,6 +348,7 @@ describe('RunDetailPage', () => {
     await waitFor(() => expect(v.getByText(/1 change to the agent/)).toBeTruthy());
     expect((v.getByLabelText('p1 intent') as HTMLTextAreaElement).value).toBe('Publish post');
     fireEvent.click(v.getByText('Reset to original'));
+    expect(document.activeElement?.id).toBe('plan-title');
     expect((v.getByLabelText('p1 intent') as HTMLTextAreaElement).value).toBe('Sign in');
   });
 

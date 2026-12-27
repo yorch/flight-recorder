@@ -1,7 +1,7 @@
 import { cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { RunRow } from '../lib/api.ts';
-import { resetRunsStore } from '../lib/runsStore.ts';
+import { type RunRow, SESSION_ENDED } from '../lib/api.ts';
+import { resetRunsStore, runsSnapshot } from '../lib/runsStore.ts';
 import { Rail, rosterOf } from './Rail.tsx';
 
 const row = (id: string, status: string, title: string): RunRow =>
@@ -30,6 +30,20 @@ describe('Rail', () => {
     expect(live.map((r) => r.title)).toEqual(['Live one']);
     expect(recent.map((r) => r.title)).toEqual(['Cancelled thing', 'Done one']);
     expect(rosterOf(null)).toEqual({ live: [], recent: [] });
+  });
+
+  it('says that the session ended when a gate answers 401', async () => {
+    vi.stubGlobal('fetch', async () => new Response('authentication required', { status: 401 }));
+    const v = render(<Rail route={{ name: 'list' }} onHelp={() => {}} />);
+    await waitFor(() => expect(v.getByText('Signed out')).toBeTruthy());
+    expect(runsSnapshot().error).toBe(SESSION_ENDED);
+  });
+
+  it('says that the session ended when the login in front redirects to its sign-in page', async () => {
+    vi.stubGlobal('fetch', async () => ({ type: 'opaqueredirect', status: 0, ok: false }) as Response);
+    const v = render(<Rail route={{ name: 'list' }} onHelp={() => {}} />);
+    await waitFor(() => expect(v.getByText('Signed out')).toBeTruthy());
+    expect(runsSnapshot().error).toBe(SESSION_ENDED);
   });
 
   it('lists runs as links, marks the current one, and has no action-like buttons', async () => {

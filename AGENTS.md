@@ -81,13 +81,13 @@ src/                     orchestrator (runs inside the container)
   agent/                 actions (zod + wire schema + agentWireSchema), loop (incl. finish nudge),
                          prompt.ts + plan-prompts.ts (LEAD-AUTHORED — do not reword without review),
                          planner (+ evaluator), verdict, budget, coords, model factory, plan.ts,
-                         abort.ts (cancel/timeouts), mask.ts (observation redaction), expect.ts (spec.expect)
+                         abort.ts (cancel/timeouts), stub-script.ts, mask.ts (observation redaction), expect.ts (spec.expect)
   agent/providers/       anthropic.ts, openai.ts (raw fetch, retries in http.ts), stub.ts, client.ts (shared base)
   postprocess/           timemap, zoom, chapters, duration, render, eventlog, params, cli
   report/                report.json/md/html (escapeHtml everywhere); types.ts (shared with ui/, types only)
   runner/                host daemon: token, request validation, manager (queue), docker (spawn, no shell),
                          state (private state dir, log redaction), http
-  server/                control-plane API: api (routes only), run-store, runner-client, sse, static, files,
+  server/                control-plane API: api (routes only), run-store, runner-client, sse, static, files, zip,
                          form, multipart, progress, guards (Host/Origin/CT)
 ui/                      React + Vite SPA (workspace member, vitest tests)
 docker/ui/               ui image (multi-stage: vite build → node runtime)

@@ -23,9 +23,9 @@ import { nav } from '../lib/router.ts';
 import { fmtBytes } from '../lib/status.ts';
 
 const NETWORK_HINTS: Record<NetworkPreset, string> = {
-  limited: 'The browser reaches only the start URL and the allowed origins and hosts, through the proxy.',
-  full: 'Every public site is reachable through the proxy. Private and local addresses stay blocked unless you list them below.',
-  offline: 'The browser reaches nothing. Every request is blocked at the proxy.',
+  limited: 'The browser reaches only the start URL and the extra sites and hosts listed below.',
+  full: 'Pages may load from any public site, but the test may still only open the start URL and the extra origins below. Private and local addresses stay blocked unless you list them.',
+  offline: 'The browser reaches nothing, not even the start URL, so the start page will not load. Use this only to test that.',
 };
 const NETWORK_LABEL: Record<NetworkPreset, string> = { limited: 'Limited', full: 'Full', offline: 'Offline' };
 const DRAFT = 'new-run';
@@ -107,17 +107,23 @@ export function NewRun() {
     writeDraft(DRAFT, isDirty(f) || names.length ? { form: f, files: names } : null);
   }, [f, files, lostFiles]);
 
+  const checkFiles = (next: File[], lost: string[]) => {
+    const problem = validateForm(values, next, lost)['f-assets'];
+    setErrors(({ 'f-assets': _, ...rest }) => (problem ? { ...rest, 'f-assets': problem } : rest));
+  };
   const addFiles = (list: FileList | null) => {
     const added = [...(list ?? [])];
     const names = new Set(added.map((x) => x.name));
     const next = [...files.filter((x) => !names.has(x.name)), ...added];
+    const lost = lostFiles.filter((n) => !names.has(n));
     setFiles(next);
-    setLostFiles((l) => l.filter((n) => !names.has(n)));
-    checkFiles(next);
+    setLostFiles(lost);
+    checkFiles(next, lost);
   };
-  const checkFiles = (next: File[]) => {
-    const problem = validateForm(values, next)['f-assets'];
-    setErrors(({ 'f-assets': _, ...rest }) => (problem ? { ...rest, 'f-assets': problem } : rest));
+  const dropLost = (lost: string[]) => {
+    setLostFiles(lost);
+    checkFiles(files, lost);
+    document.getElementById('f-assets')?.focus();
   };
 
   const clear = () => {
@@ -133,7 +139,7 @@ export function NewRun() {
     e.preventDefault();
     if (busy) return;
     setSubmitError(null);
-    const found = validateForm(values, files);
+    const found = validateForm(values, files, lostFiles);
     setErrors(found);
     const first = FIELDS.find((id) => found[id]);
     if (first) {
@@ -333,35 +339,48 @@ export function NewRun() {
             {missingTypes.length > 0 && <p className="hint warn">Select at least one input type for: {missingTypes.join(', ')}</p>}
             <div className="field">
               <label htmlFor="f-network">Network access</label>
-              <select id="f-network" value={f.network} onChange={(e) => set({ network: e.target.value as NetworkPreset })}>
+              <select
+                id="f-network"
+                aria-describedby="network-hint"
+                value={f.network}
+                onChange={(e) => set({ network: e.target.value as NetworkPreset })}
+              >
                 <option value="limited">Limited: listed sites only (default)</option>
                 <option value="full">Full: all public sites</option>
                 <option value="offline">Offline: nothing</option>
               </select>
-              <p className="hint">{NETWORK_HINTS[f.network]}</p>
+              <p id="network-hint" className={f.network === 'offline' ? 'hint warn' : 'hint'}>
+                {NETWORK_HINTS[f.network]}
+              </p>
             </div>
             <div className="grid2">
               <div className="field">
                 <label htmlFor="f-hosts">Extra allowed hosts</label>
                 <input
-                  {...aria('f-hosts')}
+                  {...aria('f-hosts', 'hosts-hint')}
                   className="mono"
                   value={f.hosts}
                   onChange={(e) => edit('f-hosts', { hosts: e.target.value })}
                   placeholder="host:port, host2:443"
                 />
                 {fieldError('f-hosts')}
+                <p id="hosts-hint" className="hint">
+                  Servers the pages of the test load from, such as a CDN or an API. The port is 443 if you leave it out.
+                </p>
               </div>
               <div className="field">
                 <label htmlFor="f-origins">Extra allowed origins</label>
                 <input
-                  {...aria('f-origins')}
+                  {...aria('f-origins', 'origins-hint')}
                   className="mono"
                   value={f.origins}
                   onChange={(e) => edit('f-origins', { origins: e.target.value })}
                   placeholder="https://app.example"
                 />
                 {fieldError('f-origins')}
+                <p id="origins-hint" className="hint">
+                  Other sites the test may open, such as a sign-in page. The start URL is always allowed.
+                </p>
               </div>
             </div>
           </Section>
@@ -410,7 +429,34 @@ export function NewRun() {
               <p id="assets-hint" className="hint">
                 Up to {MAX_FILES} files, {fmtBytes(MAX_FILE_BYTES)} each.
               </p>
-              {lostFiles.length > 0 && <p className="hint warn">Select these files again: {lostFiles.join(', ')}</p>}
+              {lostFiles.length > 0 && (
+                <>
+                  <p className="hint warn">
+                    Your draft had these files, but the browser does not keep them. Select them again, or remove them.{' '}
+                    {lostFiles.length > 1 && (
+                      <button type="button" className="link-btn" onClick={() => dropLost([])}>
+                        Remove all
+                      </button>
+                    )}
+                  </p>
+                  <ul className="file-list" aria-label="Files to select again">
+                    {lostFiles.map((name) => (
+                      <li key={name}>
+                        <span className="mono wrap-any">{name}</span>
+                        <span className="cell-sub">not selected</span>
+                        <button
+                          type="button"
+                          className="btn ghost small"
+                          aria-label={`Remove ${name}`}
+                          onClick={() => dropLost(lostFiles.filter((n) => n !== name))}
+                        >
+                          Remove
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
               {files.length > 0 && (
                 <ul className="file-list" aria-label="Selected files">
                   {files.map((x) => (
@@ -424,7 +470,7 @@ export function NewRun() {
                         onClick={() => {
                           const next = files.filter((y) => y !== x);
                           setFiles(next);
-                          checkFiles(next);
+                          checkFiles(next, lostFiles);
                           document.getElementById('f-assets')?.focus();
                         }}
                       >

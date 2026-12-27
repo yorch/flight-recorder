@@ -58,6 +58,19 @@ describe('report content (§15.6)', () => {
       assert.ok(out.includes('s2 heading shown: PASS'));
     }
   });
+  it('does not call a criterion met or merely unverified when one of its checks failed', () => {
+    const assertions = [...input.assertions, { step_id: 's3', label: 'count', criterion: 'c1', passed: false, kind: 'text' as const }];
+    const r = buildReportJson({ ...input, assertions });
+    for (const out of [renderReportMd(r), renderReportHtml(r)]) {
+      assert.ok(out.includes('NOT MET (a check failed)'));
+      assert.ok(!out.includes('UNVERIFIED (evaluator'));
+    }
+  });
+  it('lists the chapters, since a player opened from disk has none, and warns about what the screen shows', () => {
+    assert.ok(md.includes('| 1:12.8 | p1 | PASSED |'));
+    assert.ok(html.includes('<tr><td>1:12.8</td><td>p1</td><td>PASSED</td></tr>'));
+    for (const out of [md, html]) assert.ok(out.includes('anything typed into a visible text field'));
+  });
 
   it("separates the reason, the agent claim, the checks and Chrome's own traffic", () => {
     const r = buildReportJson({

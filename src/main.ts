@@ -110,6 +110,8 @@ async function main(): Promise<number> {
     console.error(`ERROR: ${message(err)}`); // no run directory yet, so no run.json either
     return exitCode('ERROR');
   }
+  // This container's uid is rarely that of the person who runs it: let them delete the run again (§9).
+  process.umask(0);
   const runDir = path.join(cfg.artifactRoot, cfg.runId);
   fs.mkdirSync(runDir, { recursive: false }); // fails if it exists
   fs.mkdirSync(path.join(runDir, 'logs'));

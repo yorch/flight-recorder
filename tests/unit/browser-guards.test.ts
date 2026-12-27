@@ -45,6 +45,7 @@ function fakePage(over: Record<string, unknown> = {}) {
     ...over,
   });
   const el = {
+    count: async () => 1,
     scrollIntoViewIfNeeded: async () => {},
     boundingBox: async () => ({ x: 1, y: 1, width: 4, height: 4 }),
     click: async () => {},

@@ -83,7 +83,7 @@ export function buildReportJson(i: ReportInput) {
           return {
             id: c.id,
             description: c.description,
-            verified: proven && ev?.status === 'MET',
+            verified: proven && ev?.status === 'MET' && assertions.every((a) => a.passed),
             evaluator_status: ev?.status ?? 'UNCLEAR',
             evidence: ev?.evidence ?? '',
             screenshots: ev?.screenshots ?? [],
@@ -111,6 +111,7 @@ export function buildReportJson(i: ReportInput) {
     issues: i.evaluation?.issues ?? [],
     conclusions: i.evaluation?.conclusions ?? '',
     assertions: i.assertions,
+    chapters: i.chapters.map(({ title, status, start }) => ({ title, status, start })),
     artifacts: {
       video: (i.files?.video ?? true) ? 'final.mp4' : null,
       raw_video: (i.files?.raw_video ?? true) ? 'raw.mkv' : null,
@@ -124,6 +125,7 @@ type ReportJson = ReturnType<typeof buildReportJson>;
 
 /** An evaluator MET without passing assertion evidence must not read as met. */
 const criterionLabel = (c: CriterionReport): string => {
+  if (c.evaluator_status !== 'NOT_MET' && c.assertions.some((a) => !a.passed)) return 'NOT MET (a check failed)';
   if (c.verified) return 'VERIFIED';
   return c.evaluator_status === 'MET' ? 'UNVERIFIED (evaluator: MET)' : c.evaluator_status;
 };
@@ -154,6 +156,9 @@ const videoTime = (s: number): string => {
   const t = Math.round(s * 10);
   return `${Math.floor(t / 600)}:${((t % 600) / 10).toFixed(1).padStart(4, '0')}`;
 };
+
+const SCREEN_NOTICE =
+  'The video and the screenshots show the screen as it was, including anything typed into a visible text field. Check them before you share them.';
 
 const recordings = (r: ReportJson): string[] =>
   [r.artifacts.video, r.artifacts.raw_video, r.artifacts.chapters_vtt].filter((f) => f !== null);
@@ -199,7 +204,13 @@ export function renderReportMd(r: ReportJson): string {
     '',
     files.length ? `- ${files.map((f) => `[${f}](${f})`).join(' · ')}` : 'No recording.',
     '',
+    SCREEN_NOTICE,
+    '',
   ];
+  if (r.chapters.length) {
+    md.push('| Time | Chapter | Result |', '|---|---|---|');
+    md.push(...r.chapters.map((c) => `| ${videoTime(c.start)} | ${t(c.title)} | ${t(c.status)} |`), '');
+  }
   if (checks.length) md.push('## Checks', '', ...checks.map((c) => `- ${t(c)}`), '');
   if (r.plan) {
     md.push(`## Plan: ${t(r.plan.title)}`, '');
@@ -266,6 +277,12 @@ export function renderReportHtml(r: ReportJson): string {
   const links = [raw_video, chapters_vtt].filter((f) => f !== null).map((f) => `<a href="${f}">${f}</a>`);
   if (links.length) html.push(`<p>${links.join(' · ')}</p>`);
   if (!recordings(r).length) html.push('<p>No recording.</p>');
+  if (r.chapters.length) {
+    // A player opened from disk shows no chapters: browsers refuse a <track> over file://.
+    const rows = r.chapters.map((c) => `<tr><td>${videoTime(c.start)}</td><td>${e(c.title)}</td><td>${e(c.status)}</td></tr>`);
+    html.push(`<table><tr><th>Time</th><th>Chapter</th><th>Result</th></tr>${rows.join('')}</table>`);
+  }
+  html.push(`<p>${SCREEN_NOTICE}</p>`);
   html.push('</section>');
   if (checks.length) html.push(`<section><h2>Checks</h2><ul>${checks.map((c) => `<li>${e(c)}</li>`).join('')}</ul></section>`);
   if (r.plan) {

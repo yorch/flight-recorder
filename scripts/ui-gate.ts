@@ -80,8 +80,31 @@ function authorized(header: string | undefined): boolean {
   return crypto.timingSafeEqual(digest(decoded.slice(0, at)), wantUser) && crypto.timingSafeEqual(digest(decoded.slice(at + 1)), wantPass);
 }
 
-const accessTeam = (process.env.GATE_ACCESS_TEAM_DOMAIN ?? '').trim();
+const accessTeam = (process.env.GATE_ACCESS_TEAM_DOMAIN ?? '')
+  .trim()
+  .toLowerCase()
+  .replace(/^https:\/\//, '')
+  .replace(/\/$/, '');
 const accessAud = (process.env.GATE_ACCESS_AUD ?? '').trim();
+if (Boolean(accessTeam) !== Boolean(accessAud)) {
+  console.error('gate: set both GATE_ACCESS_TEAM_DOMAIN and GATE_ACCESS_AUD, or neither (basic auth only)');
+  process.exit(2);
+}
+if (accessTeam && !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(accessTeam)) {
+  console.error('gate: GATE_ACCESS_TEAM_DOMAIN must be a host name such as example.cloudflareaccess.com');
+  process.exit(2);
+}
+
+const REFUSAL_LOG_MS = 60_000;
+const refusals = new Map<string, number>();
+/** Why a login failed, for the operator; each reason at most once a minute, since anyone can cause one. */
+function logRefusal(reason: string): void {
+  const now = Date.now();
+  if (now - (refusals.get(reason) ?? Number.NEGATIVE_INFINITY) < REFUSAL_LOG_MS) return;
+  refusals.set(reason, now);
+  console.log(`gate: refused: ${reason}`);
+}
+const refuseAssertion = (reason: string): void => logRefusal(`the Cloudflare Access assertion was not accepted: ${reason}`);
 const accessJwksUrl = process.env.GATE_ACCESS_JWKS_URL || (accessTeam ? `https://${accessTeam}/cdn-cgi/access/certs` : '');
 
 const jwksFor = createJwksCache(async () => {
@@ -101,9 +124,10 @@ const jwksFor = createJwksCache(async () => {
 async function viaAccess(header: string | string[] | undefined): Promise<boolean> {
   if (!accessTeam || !accessAud || typeof header !== 'string' || header === '') return false;
   const kid = kidOf(header);
+  if (!kid) refuseAssertion('it is not a JWT');
   const keys = kid ? await jwksFor(kid) : null;
-  if (!keys) return false;
-  return verifyAccessJwt(header, keys, { teamDomain: accessTeam, aud: accessAud }) !== null;
+  if (!keys) return false; // the key loader has logged why
+  return verifyAccessJwt(header, keys, { teamDomain: accessTeam, aud: accessAud, onReject: refuseAssertion }) !== null;
 }
 
 const server = http.createServer((req, res) => {
@@ -143,7 +167,10 @@ const server = http.createServer((req, res) => {
   viaAccess(req.headers['cf-access-jwt-assertion'])
     .then((ok) => {
       if (ok || authorized(req.headers.authorization)) forward();
-      else deny();
+      else {
+        if (req.headers.authorization) logRefusal('wrong user name or password');
+        deny();
+      }
     })
     .catch(() => deny());
 });

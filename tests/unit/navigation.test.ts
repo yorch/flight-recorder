@@ -15,9 +15,9 @@ describe('navigationError', () => {
       navigationError('http://app.test/', 503, { 'x-squid-error': 'ERR_DNS_FAIL 0' }),
       'Navigation to http://app.test/ returned HTTP 503 (proxy error: ERR_DNS_FAIL 0)',
     );
-    assert.match(
-      navigationError('http://evil.test/', 403, { 'x-squid-error': 'ERR_ACCESS_DENIED 0' }) ?? '',
-      /HTTP 403 \(proxy error: ERR_ACCESS_DENIED/,
+    assert.equal(
+      navigationError('http://evil.test/', 403, { 'x-squid-error': 'ERR_ACCESS_DENIED 0' }),
+      "http://evil.test/ was blocked by this run's network setting",
     );
   });
 });

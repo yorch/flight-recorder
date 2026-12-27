@@ -136,6 +136,26 @@ describe('NewRun', () => {
     expect((sent as unknown as FormData).getAll('assets')).toHaveLength(1);
   });
 
+  it('will not start while files of a restored draft are missing', async () => {
+    const first = render(<NewRun />);
+    const q1 = await fill(first);
+    Object.defineProperty(q1('#f-assets'), 'files', { value: [new File(['a'], 'a.png'), new File(['b'], 'b.png')] });
+    fireEvent.change(q1('#f-assets'));
+    first.unmount();
+    const v = render(<NewRun />);
+    const q = <T extends Element>(sel: string) => v.container.querySelector(sel) as T;
+    await waitFor(() => expect(q<HTMLSelectElement>('#f-model').value).toBe('stub'));
+    fireEvent.submit(q('form'));
+    expect(q('#f-assets-error').textContent).toBe('Select these files again or remove them: a.png, b.png.');
+    expect(sent).toBeNull();
+    fireEvent.click(v.getByLabelText('Remove a.png'));
+    expect(q('#f-assets-error').textContent).toContain('them: b.png.');
+    fireEvent.click(v.getByLabelText('Remove b.png'));
+    expect(q('#f-assets-error')).toBeNull();
+    await act(async () => fireEvent.submit(q('form')));
+    expect((sent as unknown as FormData).getAll('assets')).toHaveLength(0);
+  });
+
   it('says that models failed to load, blocks submit, and recovers on Retry', async () => {
     const ok = globalThis.fetch;
     vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: 'boom' }), { status: 500 }));

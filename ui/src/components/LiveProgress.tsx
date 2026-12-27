@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import type { LiveProgress as LiveProgressData, LiveStepEntry, Plan } from '../lib/api.ts';
 import { artifactUrl } from '../lib/api.ts';
-import { fmtElapsed, toneOf } from '../lib/status.ts';
+import { countOf, fmtElapsed, toneOf } from '../lib/status.ts';
 import { useTableState } from '../lib/useTableState.ts';
 import { type Column, DataTable } from './DataTable.tsx';
 import { Panel } from './Panel.tsx';
@@ -110,7 +110,7 @@ export function StepLog({ progress }: { progress: LiveProgressData | null }) {
   const newestFirst = useMemo(() => [...(steps ?? [])].reverse(), [steps]);
   const [state, setState] = useTableState(null);
   return (
-    <Panel title="Agent step log" meta={`${newestFirst.length} steps`}>
+    <Panel title="Agent step log" meta={countOf(newestFirst.length, 'steps')}>
       <DataTable
         label="Agent step log"
         noun="steps"
