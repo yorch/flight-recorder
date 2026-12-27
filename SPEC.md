@@ -136,7 +136,7 @@ src/
   report/report.ts          # report.{json,md,html} (§15.6)
   runner/                   # host daemon: index, http, manager, request, docker, state, token (§16.1)
   server/                   # control-plane API: index, api, run-store, runner-client, sse, static,
-                            #   files, form, multipart, progress, guards (§16.2)
+                            #   files, zip, form, multipart, progress, guards (§16.2)
 ui/                         # React + Vite console (§16.3)
 site/                       # documentation site (§14.1)
 tests/                      # unit/, acceptance/, fixtures/, specs/ (TestSpecs, §6.1), stub/
