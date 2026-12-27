@@ -6,15 +6,7 @@ import type { TestSpec } from '../config.ts';
 import type { EventLog, Size, Status } from '../events.ts';
 import type { InteractionEngine } from '../interaction.ts';
 import { AssertionFailure } from '../interaction.ts';
-import {
-  expandForCheck,
-  expandForUrlCheck,
-  literalSecretIn,
-  redact,
-  redactDeep,
-  resolvePlaceholders,
-  SecretBindingError,
-} from '../secrets.ts';
+import { expandForCheck, literalSecretIn, redact, redactDeep, resolvePlaceholders, SecretBindingError } from '../secrets.ts';
 import { DialogOpened, type Session } from '../session.ts';
 import { RunCancelled, raceAbort } from './abort.ts';
 import { type AgentAction, AgentTurn, agentWireSchema, normalizeEnums } from './actions.ts';
@@ -71,6 +63,8 @@ export interface AgentContext {
 export interface AgentOutcome {
   claimed: Status;
   summary: string;
+  /** The agent ended the run with `done`, so `summary` is its own claim. */
+  agentFinished?: boolean;
   assertionFailed?: boolean;
   steps?: number;
   cancelled?: boolean;
@@ -248,7 +242,7 @@ async function execute(ctx: AgentContext, stepId: string, action: AgentAction): 
     case 'assert_text':
       return engine.assertText(stepId, action.label, action.role, expandForCheck(action.name), expandForCheck(action.contains), 5_000, ps);
     case 'assert_url':
-      return engine.assertUrl(stepId, action.label, expandForUrlCheck(action.matches), ps);
+      return engine.assertUrl(stepId, action.label, action.matches, ps);
     case 'assert_visual':
       return engine.recordVerdict(stepId, action.label, action.verdict, action.reasoning, ps);
     case 'step_done':
@@ -358,7 +352,7 @@ export async function runAgent(ctx: AgentContext): Promise<AgentOutcome> {
             continue;
           }
         }
-        return { claimed: action.status, summary: action.summary, steps: n };
+        return { claimed: action.status, summary: action.summary, agentFinished: true, steps: n };
       }
       if (ctx.plan && !('plan_step' in action && action.plan_step !== null)) {
         history.push({ step_id: stepId, action, result: 'FAILED', error: 'Action missing plan_step (required when a plan exists)' });

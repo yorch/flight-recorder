@@ -44,6 +44,20 @@ describe('VerdictPanel', () => {
     expect(v.getByTestId('report-panel').getAttribute('data-tone')).toBe('bad');
   });
 
+  it('sets the agent claim apart from the reason and lists the expected results', () => {
+    const r = {
+      ...report,
+      agent_summary: 'All done!',
+      expectations: [{ check: 'heading "Hi" is visible', passed: false, error: 'not there' }],
+    };
+    const v = render(<VerdictPanel runId="r" report={r} run={null} />);
+    expect(v.getByTestId('agent-claim').textContent).toContain('All done!');
+    expect(v.getByTestId('expectations').textContent).toMatch(/FAILED.*heading "Hi" is visible.*not there/);
+    cleanup();
+    const same = render(<VerdictPanel runId="r" report={{ ...r, agent_summary: r.summary }} run={null} />);
+    expect(same.queryByTestId('agent-claim')).toBeNull();
+  });
+
   it('falls back to run.json for terminal runs without a report', () => {
     const v = render(
       <VerdictPanel runId="r" report={null} run={{ run_id: 'r', status: 'CANCELLED', summary: 'cancelled by user', exit_code: 4 }} />,

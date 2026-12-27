@@ -42,11 +42,25 @@ export interface RunState {
 }
 
 /**
- * §16.2 merged state. run.json decides; without it a run has still ended when the runner
- * says so, or when a reachable runner does not know a run older than a minute. A live
- * status.json never outranks that: a killed orchestrator leaves it at its last phase.
+ * ended.json in the request dir: how a run without a run.json ended, kept because the runner may be
+ * down, or have forgotten the run, the next time somebody looks.
  */
-export function mergeRunState(i: { run?: RunJson; phase?: string; runner: RunnerView; ageMs: number }): RunState {
+interface EndedJson {
+  status: string;
+  error: string;
+  exit_code: number | null;
+  log_tail: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+}
+
+/**
+ * §16.2 merged state. run.json decides; without it a run has still ended when the runner
+ * says so, when it was seen to end before (`saved`), or when a reachable runner does not know
+ * a run older than a minute. A live status.json never outranks that: a killed orchestrator
+ * leaves it at its last phase.
+ */
+export function mergeRunState(i: { run?: RunJson; phase?: string; saved?: EndedJson; runner: RunnerView; ageMs: number }): RunState {
   if (i.run) return { status: i.run.status ?? 'ERROR', terminal: true, ended: null };
   const ended = (status: string, error: string, exit_code: number | null = null): RunState => ({
     status,
@@ -60,6 +74,7 @@ export function mergeRunState(i: { run?: RunJson; phase?: string; runner: Runner
     if (i.runner.state === 'exited') return ended('ERROR', i.runner.error ?? 'The run ended without producing a result.', code);
     return { status: i.phase ?? i.runner.state, terminal: false, ended: null };
   }
+  if (i.saved) return ended(i.saved.status, i.saved.error, i.saved.exit_code);
   if (i.runner === null && i.ageMs > UNKNOWN_RUN_GRACE_MS)
     return ended('ERROR', 'The runner has no record of this run and it left no result, so it is no longer running.');
   return { status: i.phase ?? 'submitted', terminal: false, ended: null };
@@ -94,13 +109,35 @@ export function createRunStore(deps: { dataDir: string; artifactsDir: string; ru
     const run = readRun(artDir(id));
     const phase = readJsonFile<{ phase?: string }>(path.join(artDir(id), 'status.json'))?.phase;
     const submitted = Date.parse(submittedAt ?? '') || runIdMs(id);
-    return { run, phase, ...mergeRunState({ run, phase, runner: view, ageMs: Date.now() - submitted }) };
+    const saved = run ? undefined : readEnded(id);
+    const merged = mergeRunState({ run, phase, saved, runner: view, ageMs: Date.now() - submitted });
+    return { run, phase, saved: merged.ended ? saved : undefined, ...merged };
+  };
+
+  const endedFile = (id: string) => path.join(reqDir(id), 'ended.json');
+  const readEnded = (id: string): EndedJson | undefined => {
+    const e = readJsonFile<EndedJson>(endedFile(id));
+    return e && typeof e.status === 'string' && typeof e.error === 'string' ? e : undefined;
+  };
+  /** Keeps what the runner's full answer (`view`, not a list entry) says about a run that ended without a result. */
+  const remember = (id: string, view: RunnerView, s: ReturnType<typeof stateOf>): void => {
+    if (!s.ended || view === 'unreachable' || (view === null && s.saved)) return;
+    const { log_tail = null, started_at = null, ended_at = null } = view ?? {};
+    const e: EndedJson = { status: s.status, ...s.ended, log_tail, started_at, ended_at };
+    if (JSON.stringify(e) === JSON.stringify(s.saved)) return;
+    try {
+      atomicWrite(endedFile(id), JSON.stringify(e));
+    } catch {
+      /* a full or read-only disk: the live answer still holds */
+    }
   };
 
   const state = async (id: string) => {
     const dir = requireRunDir(id);
     const view = await runnerView(id);
-    return stateOf(id, view, readJsonFile<RequestJson>(path.join(dir, 'request.json'))?.submitted_at);
+    const s = stateOf(id, view, readJsonFile<RequestJson>(path.join(dir, 'request.json'))?.submitted_at);
+    remember(id, view, s);
+    return s;
   };
 
   const row = (id: string, view: RunnerView) => {
@@ -116,10 +153,10 @@ export function createRunStore(deps: { dataDir: string; artifactsDir: string; ru
       phase: s.phase ?? null,
       status: s.status,
       terminal: s.terminal,
-      exit_code: s.run?.exit_code ?? known?.exit_code ?? null,
-      summary: s.run?.summary ?? null,
-      started_at: s.run?.started_at ?? known?.started_at ?? null,
-      ended_at: s.run?.ended_at ?? known?.ended_at ?? null,
+      exit_code: s.run?.exit_code ?? known?.exit_code ?? s.ended?.exit_code ?? null,
+      summary: s.run?.summary ?? s.saved?.error ?? s.ended?.error ?? null,
+      started_at: s.run?.started_at ?? known?.started_at ?? s.saved?.started_at ?? null,
+      ended_at: s.run?.ended_at ?? known?.ended_at ?? s.saved?.ended_at ?? null,
       steps: s.run?.steps ?? null,
       tokens: s.run?.tokens ?? null,
     };
@@ -148,6 +185,7 @@ export function createRunStore(deps: { dataDir: string; artifactsDir: string; ru
     const present = new Set(ids);
     for (const id of finished.keys()) if (!present.has(id)) finished.delete(id);
     const rows = [];
+    let runner_reachable: boolean | null = null; // null: no unfinished run, so it was not asked
     const open: string[] = [];
     for (const id of ids) {
       const done = finishedRow(id);
@@ -159,9 +197,18 @@ export function createRunStore(deps: { dataDir: string; artifactsDir: string; ru
         (l) => new Map(l.map((r) => [r.run_id, r])),
         () => null,
       );
-      for (const id of open) rows.push(row(id, runs ? (runs.get(id) ?? null) : 'unreachable'));
+      runner_reachable = runs !== null;
+      for (const id of open) {
+        const view = runs ? (runs.get(id) ?? null) : 'unreachable';
+        let r = row(id, view);
+        if (r.terminal && view !== 'unreachable' && !readEnded(id)) {
+          await state(id); // list entries carry no reason: fetch it once, and keep it
+          r = row(id, view);
+        }
+        rows.push(r);
+      }
     }
-    return rows.sort((a, b) => b.run_id.localeCompare(a.run_id));
+    return { runs: rows.sort((a, b) => b.run_id.localeCompare(a.run_id)), runner_reachable };
   };
 
   const detail = async (id: string) => {
@@ -171,10 +218,11 @@ export function createRunStore(deps: { dataDir: string; artifactsDir: string; ru
     const known = view === 'unreachable' ? null : view;
     const request = readJsonFile<RequestJson>(path.join(dir, 'request.json'));
     const s = stateOf(id, view, request?.submitted_at);
+    remember(id, view, s);
     const events = readLines(path.join(art, 'events.jsonl'));
     // A run that died mid-way has no RUN_END: stop its clock at the end the runner saw, else at its last event.
     const lastEvent = (events.at(-1) as { t_ms?: number } | undefined)?.t_ms;
-    const clock = s.terminal ? Date.parse(known?.ended_at ?? '') || lastEvent : undefined;
+    const clock = s.terminal ? Date.parse(known?.ended_at ?? s.saved?.ended_at ?? '') || lastEvent : undefined;
     const artifact = (name: string) => readJsonFile<unknown>(path.join(art, name)) ?? null;
     return {
       run_id: id,
@@ -182,10 +230,11 @@ export function createRunStore(deps: { dataDir: string; artifactsDir: string; ru
       spec: readJsonFile<unknown>(path.join(dir, 'spec.json')) ?? null,
       display_status: s.status,
       terminal: s.terminal,
+      runner_reachable: view !== 'unreachable',
       runner_state: known?.state ?? null,
       runner_error: s.ended?.error ?? known?.error ?? null,
-      runner_exit_code: known?.exit_code ?? null,
-      runner_log_tail: known?.log_tail ?? null,
+      runner_exit_code: known?.exit_code ?? s.ended?.exit_code ?? null,
+      runner_log_tail: known?.log_tail ?? s.saved?.log_tail ?? null,
       status: artifact('status.json'), // raw; the merged one is display_status
       run: s.run ?? null,
       plan: artifact('plan.json'),
@@ -268,7 +317,15 @@ export function createRunStore(deps: { dataDir: string; artifactsDir: string; ru
     const { status } = await state(id);
     if (status !== 'awaiting_approval') throw new HttpError(409, `this run is not waiting for approval (status: ${status})`);
     fs.mkdirSync(path.join(dir, 'control'), { recursive: true });
-    atomicWrite(path.join(dir, 'control', 'approval.json'), JSON.stringify(plan === undefined ? { decision } : { decision, plan }));
+    const file = path.join(dir, 'control', 'approval.json');
+    try {
+      // Exclusive: the first decision stands. The orchestrator reads a half-written file again.
+      fs.writeFileSync(file, JSON.stringify(plan === undefined ? { decision } : { decision, plan }), { flag: 'wx' });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      const was = readJsonFile<{ decision?: string }>(file)?.decision === 'reject' ? 'rejected' : 'approved';
+      throw new HttpError(409, `this plan was already ${was}`);
+    }
   };
 
   const cancel = async (id: string): Promise<{ state: string }> => {

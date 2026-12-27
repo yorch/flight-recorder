@@ -1,4 +1,4 @@
-import type { RunRow, StatusInfo } from './api.ts';
+import type { EgressSummary, RunRow, StatusInfo } from './api.ts';
 
 // Status merge display: the API already merges request → runner → status.json → run.json
 // into `row.status`; here we normalise to the §16.3 badge set plus fallbacks.
@@ -38,8 +38,17 @@ export const isTerminalRow = (row: Pick<RunRow, 'status' | 'terminal'>): boolean
 export const STATUS_HELP: Record<string, string> = {
   unverified: 'The agent finished, but no recorded check proves every success criterion.',
   error: 'A setup or tool problem stopped the run, so it says nothing about the site under test. Not counted in the pass rate.',
-  cancelled: 'Stopped before a verdict: cancelled, plan rejected, or approval timed out.',
+  cancelled: 'Stopped before a verdict: cancelled, plan rejected, approval timed out, or the runner was stopped.',
 };
+
+export const RUNNER_DOWN =
+  'The runner is not answering, so unfinished runs show their last known state and new runs cannot start. Check that it is running.';
+
+/** Blocked requests by who made them: the pages of the run, or Chrome for itself (updates, sign-in checks). */
+export function blockedCounts(e: EgressSummary | null | undefined): { page: number; chrome: number } {
+  const sum = (own: boolean) => (e?.denied ?? []).reduce((n, d) => n + (Boolean(d.background) === own ? d.count : 0), 0);
+  return { page: sum(false), chrome: sum(true) };
+}
 
 export const EXIT_HELP =
   'Process exit code: 0 passed, 1 failed, 2 error (setup or tool problem), 3 unverified, 4 cancelled. Anything else is an infrastructure failure.';

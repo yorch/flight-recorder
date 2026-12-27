@@ -36,6 +36,7 @@ const handler = createApiHandler({
   uiDist,
   allowedHosts: () => [`localhost:${actualPort}`, `127.0.0.1:${actualPort}`, `[::1]:${actualPort}`, ...extraHosts],
   runner: httpRunnerClient(runnerUrl, runnerToken),
+  watchMs: 30_000,
 });
 
 const server = http.createServer((req, res) => {

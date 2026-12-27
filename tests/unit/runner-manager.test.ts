@@ -136,7 +136,7 @@ describe('RunManager cancel and teardown (§16.1)', () => {
     h.m.submit(id(1), dir);
     await until(() => h.state(id(1)) === 'running', 'running');
     h.m.cancel(id(1));
-    assert.ok(fs.existsSync(path.join(dir, 'control', 'cancel')));
+    assert.equal(fs.readFileSync(path.join(dir, 'control', 'cancel'), 'utf8'), ''); // empty: the user asked
     assert.equal(h.count(`down ${id(1)}`), 0);
     await until(() => h.state(id(1)) === 'cancelled', 'cancelled');
     assert.equal(h.count(`down ${id(1)}`), 2);
@@ -235,6 +235,8 @@ describe('RunManager restart (SRV-3)', () => {
     assert.equal(r?.state, 'exited');
     assert.match(r?.error ?? '', /runner stopped while this run was in progress/);
     assert.ok(r?.ended_at);
+    const note = path.join(h.data, 'requests', id(1), 'control', 'cancel');
+    assert.match(fs.readFileSync(note, 'utf8'), /runner stopped/); // so that its run.json can say why
     await until(() => h.state(id(2), next) === 'running', 'the second to resume');
     assert.equal(h.state(id(3), next), 'queued');
     assert.ok(h.calls.indexOf(`down ${id(1)}`) < h.calls.indexOf(`up ${id(2)}`));
@@ -260,6 +262,7 @@ describe('RunManager restart (SRV-3)', () => {
     await down;
     assert.equal(h.state(id(1)), 'cancelled');
     assert.match(h.m.status(id(1))?.error ?? '', /runner was stopped/);
+    assert.match(fs.readFileSync(path.join(h.data, 'requests', id(1), 'control', 'cancel'), 'utf8'), /runner was stopped/);
     assert.equal(h.count(`up ${id(2)}`), 0);
     const next = h.make();
     next.recover();

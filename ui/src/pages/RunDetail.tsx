@@ -16,7 +16,7 @@ import { apiPost, errorText, type Plan, type RunDetail } from '../lib/api.ts';
 import { groupScreenshots } from '../lib/gallery.ts';
 import { useMounted, useNow, usePageTitle } from '../lib/hooks.ts';
 import { currentParams, nav, replaceQuery, useHashParams } from '../lib/router.ts';
-import { badgeOf, EXIT_HELP, fmtClock, fmtCount, fmtDuration, fmtElapsed } from '../lib/status.ts';
+import { badgeOf, blockedCounts, EXIT_HELP, fmtClock, fmtCount, fmtDuration, fmtElapsed, RUNNER_DOWN } from '../lib/status.ts';
 import { type RunTab, tabOf, withTab } from '../lib/tabs.ts';
 import { type LinkState, useRunDetail } from '../lib/useRunDetail.ts';
 import { NotFound } from './NotFound.tsx';
@@ -128,6 +128,7 @@ export function RunDetailPage({ id }: { id: string }) {
   const awaiting = !terminal && phase === 'awaiting_approval';
   const report = detail?.report ?? null;
   const egress = run?.egress ?? report?.egress ?? null;
+  const blocked = blockedCounts(egress);
   const error = actionError ?? data.error;
   const tokens = run?.tokens ?? progress?.counters.tokens ?? null;
   const exitCode = run ? run.exit_code : end?.exit_code;
@@ -202,14 +203,19 @@ export function RunDetailPage({ id }: { id: string }) {
           <Readout k="Exit code" tone={exitCode ? 'bad' : undefined} title={EXIT_HELP}>
             {exitCode ?? '—'}
           </Readout>
-          <Readout k="Blocked requests" tone={egress?.denied.length ? 'bad' : undefined} title="Requests to hosts this run may not reach">
-            {egress ? egress.denied.reduce((n, d) => n + d.count, 0) : '—'}
+          <Readout
+            k="Blocked requests"
+            tone={blocked.page ? 'bad' : undefined}
+            title={`Requests by the tested pages to hosts this run may not reach. Chrome's own background traffic (${blocked.chrome} blocked) is not counted.`}
+          >
+            {egress ? blocked.page : '—'}
           </Readout>
           <Readout k="Chrome">{run?.chrome_version ?? report?.chrome_version ?? '—'}</Readout>
         </dl>
       </header>
 
       {error && <Banner tone="bad">{error}</Banner>}
+      {!terminal && !error && detail?.runner_reachable === false && <Banner tone="warn">{RUNNER_DOWN}</Banner>}
       {awaiting && (
         <Banner tone="warn">
           <span role="status">

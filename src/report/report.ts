@@ -4,6 +4,7 @@ import { provesCriterion } from '../agent/verdict.ts';
 import type { TestSpec } from '../config.ts';
 import type { RunStatus, Status } from '../events.ts';
 import type { Chapter } from '../postprocess/chapters.ts';
+import type { EgressSummary, ExpectResult } from './types.ts';
 
 /** The only escaping function: applied to EVERY string interpolated into report.html. */
 export function escapeHtml(s: string): string {
@@ -20,13 +21,18 @@ export interface RecordedFiles {
 export interface ReportInput {
   run_id: string;
   status: RunStatus;
+  /** Why the run has this status; the agent's own words only when it PASSED. */
   summary: string;
+  /** What the agent claimed when it finished; null when it did not get to. */
+  agent_summary?: string | null;
+  /** The `spec.expect` results; null when there are none. */
+  expectations?: ExpectResult[] | null;
   model: string;
   chrome_version: string;
   started_at: string;
   ended_at: string;
   tokens: { input: number; output: number };
-  egress: { allowed: number; denied: { host: string; count: number }[] } | null;
+  egress: EgressSummary | null;
   spec: TestSpec;
   plan: Plan | null;
   planStatus: Record<string, string>;
@@ -92,6 +98,8 @@ export function buildReportJson(i: ReportInput) {
     title: i.spec.title ?? i.spec.name,
     status: i.status,
     summary: i.summary,
+    agent_summary: i.agent_summary ?? null,
+    expectations: i.expectations ?? null,
     model: i.model,
     start_url: i.spec.start_url,
     instructions: i.spec.goal,
@@ -123,6 +131,25 @@ const criterionLabel = (c: CriterionReport): string => {
 const assertionLine = (a: CriterionReport['assertions'][number]): string =>
   `${a.step_id} ${a.label}: ${a.passed ? 'PASS' : 'FAIL'}${a.kind === 'visual' ? ' (visual, not proof)' : ''}`;
 
+/** The agent's text, when it is not already the summary. */
+const agentClaim = (r: ReportJson): string | null => (r.agent_summary && r.agent_summary !== r.summary ? r.agent_summary : null);
+
+/** Harness checks that no criterion lists: every expectation, and the assertions of a run without a plan. */
+const checkLines = (r: ReportJson): string[] => [
+  ...(r.expectations ?? []).map((e) => `Expected: ${e.check}: ${e.passed ? 'PASS' : 'FAIL'}${e.error ? ` (${e.error})` : ''}`),
+  ...(r.plan ? [] : r.assertions.map(assertionLine)),
+];
+
+/** Denied hosts a page asked for, then Chrome's own in one line: those are routine and say nothing about the site. */
+const deniedLines = (e: EgressSummary): string[] => {
+  const line = (d: EgressSummary['denied'][number]) => `${d.host} ×${d.count}`;
+  const own = e.denied.filter((d) => d.background);
+  return [
+    ...e.denied.filter((d) => !d.background).map((d) => `denied: ${line(d)}`),
+    ...(own.length ? [`also denied, Chrome's own background traffic: ${own.map(line).join(', ')}`] : []),
+  ];
+};
+
 const videoTime = (s: number): string => {
   const t = Math.round(s * 10);
   return `${Math.floor(t / 600)}:${((t % 600) / 10).toFixed(1).padStart(4, '0')}`;
@@ -153,11 +180,14 @@ const mdBlock = (s: string): string =>
 export function renderReportMd(r: ReportJson): string {
   const t = mdText;
   const files = recordings(r);
+  const claim = agentClaim(r);
+  const checks = checkLines(r);
   const md: string[] = [
     `# ${t(r.title)}`,
     '',
     `**Status:** ${r.status}`,
     `**Summary:** ${t(r.summary)}`,
+    ...(claim ? [`**Agent's own summary:** ${t(claim)}`] : []),
     `**Run:** ${t(r.run_id)} · **Model:** ${t(r.model)} · **Chrome:** ${t(r.chrome_version)}`,
     `**Started:** ${r.timing.started_at} · **Ended:** ${r.timing.ended_at} · **Tokens:** ${r.tokens.input} in / ${r.tokens.output} out`,
     '',
@@ -170,6 +200,7 @@ export function renderReportMd(r: ReportJson): string {
     files.length ? `- ${files.map((f) => `[${f}](${f})`).join(' · ')}` : 'No recording.',
     '',
   ];
+  if (checks.length) md.push('## Checks', '', ...checks.map((c) => `- ${t(c)}`), '');
   if (r.plan) {
     md.push(`## Plan: ${t(r.plan.title)}`, '');
     for (const s of r.plan.steps) {
@@ -191,7 +222,7 @@ export function renderReportMd(r: ReportJson): string {
   }
   if (r.conclusions) md.push('## Conclusions', '', mdBlock(r.conclusions), '');
   if (r.egress) {
-    md.push('## Egress', '', `- allowed: ${r.egress.allowed}`, ...r.egress.denied.map((d) => `- denied: ${t(d.host)} ×${d.count}`), '');
+    md.push('## Egress', '', `- allowed: ${r.egress.allowed}`, ...deniedLines(r.egress).map((l) => `- ${t(l)}`), '');
   }
   if (r.artifacts.screenshots.length) {
     md.push('## Screenshots', '', ...r.artifacts.screenshots.map((s) => `- [${s}](${s})`), '');
@@ -210,6 +241,8 @@ code{background:#f4f4f4;padding:.1em .3em}.multiline{white-space:pre-wrap}`;
 /** §15.6 report.html — self-contained, no scripts; every interpolated string escaped. */
 export function renderReportHtml(r: ReportJson): string {
   const e = escapeHtml;
+  const claim = agentClaim(r);
+  const checks = checkLines(r);
   const html: string[] = [
     '<!DOCTYPE html>',
     '<html lang="en"><head><meta charset="utf-8">',
@@ -218,6 +251,7 @@ export function renderReportHtml(r: ReportJson): string {
     '</head><body>',
     `<h1>${e(r.title)}</h1>`,
     `<p><strong class="status-${e(r.status)}">${e(r.status)}</strong> — ${e(r.summary)}</p>`,
+    ...(claim ? [`<p>Agent's own summary: ${e(claim)}</p>`] : []),
     `<p>Run <code>${e(r.run_id)}</code> · model <code>${e(r.model)}</code> · Chrome ${e(r.chrome_version)}<br>`,
     `Started ${e(r.timing.started_at)} · Ended ${e(r.timing.ended_at)} · Tokens ${r.tokens.input} in / ${r.tokens.output} out</p>`,
     '<section><h2>Instructions</h2>',
@@ -233,6 +267,7 @@ export function renderReportHtml(r: ReportJson): string {
   if (links.length) html.push(`<p>${links.join(' · ')}</p>`);
   if (!recordings(r).length) html.push('<p>No recording.</p>');
   html.push('</section>');
+  if (checks.length) html.push(`<section><h2>Checks</h2><ul>${checks.map((c) => `<li>${e(c)}</li>`).join('')}</ul></section>`);
   if (r.plan) {
     html.push(
       `<section><h2>Plan: ${e(r.plan.title)}</h2><table><tr><th>Step</th><th>Intent</th><th>Expected</th><th>Outcome</th><th>Notes</th><th>Chapter</th></tr>`,
@@ -262,7 +297,9 @@ export function renderReportHtml(r: ReportJson): string {
   }
   if (r.conclusions) html.push('<section><h2>Conclusions</h2>', `<p class="multiline">${e(r.conclusions)}</p></section>`);
   if (r.egress) {
-    const denied = r.egress.denied.map((d) => `<li>denied: ${e(d.host)} ×${d.count}</li>`).join('');
+    const denied = deniedLines(r.egress)
+      .map((l) => `<li>${e(l)}</li>`)
+      .join('');
     html.push(`<section><h2>Egress</h2><ul><li>allowed: ${r.egress.allowed}</li>${denied}</ul></section>`);
   }
   if (r.artifacts.screenshots.length) {

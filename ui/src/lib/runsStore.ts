@@ -11,9 +11,11 @@ export interface RunsSnapshot {
   runs: RunRow[] | null;
   error: string | null;
   updatedAt: number | null;
+  /** Unfinished runs exist and the runner did not answer. */
+  runnerDown: boolean;
 }
 
-let snap: RunsSnapshot = { runs: null, error: null, updatedAt: null };
+let snap: RunsSnapshot = { runs: null, error: null, updatedAt: null, runnerDown: false };
 const listeners = new Set<() => void>();
 let stop: (() => void) | null = null;
 
@@ -23,8 +25,8 @@ const emit = () => {
 
 export async function refreshRuns(): Promise<RunRow[] | null> {
   try {
-    const { runs } = await apiGet<{ runs: RunRow[] }>('/api/runs');
-    snap = { runs, error: null, updatedAt: Date.now() };
+    const { runs, runner_reachable } = await apiGet<{ runs: RunRow[]; runner_reachable?: boolean | null }>('/api/runs');
+    snap = { runs, error: null, updatedAt: Date.now(), runnerDown: runner_reachable === false };
     emit();
     return runs;
   } catch (err) {
@@ -51,7 +53,7 @@ export const runsSnapshot = (): RunsSnapshot => snap;
 
 /** Test hook: forget the cached snapshot. */
 export function resetRunsStore(): void {
-  snap = { runs: null, error: null, updatedAt: null };
+  snap = { runs: null, error: null, updatedAt: null, runnerDown: false };
 }
 
 export function useRuns(): RunsSnapshot {

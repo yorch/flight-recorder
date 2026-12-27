@@ -12,7 +12,7 @@ import { assertionLogText, evaluatorShots, runEvaluator, runPlanner, stepLogText
 import { computePlanVerdict, computeVerdict, exitCode } from './agent/verdict.ts';
 import { isAllowedOrigin, loadConfig, loadTestSpec } from './config.ts';
 import { Cursor } from './cursor.ts';
-import { summarizeAccessLog } from './egress.ts';
+import { markBackground, summarizeAccessLog } from './egress.ts';
 import type { RunStatus, Status } from './events.ts';
 import { EventLog } from './events.ts';
 import { checkExpectation, InteractionEngine } from './interaction.ts';
@@ -21,6 +21,7 @@ import type { Chapter } from './postprocess/chapters.ts';
 import { runPostprocess, setChaptersVerdict } from './postprocess/render.ts';
 import { ScreenRecorder } from './recorder.ts';
 import { buildReportJson, renderReportHtml, renderReportMd } from './report/report.ts';
+import type { ExpectResult } from './report/types.ts';
 import { loadSecrets, redact, redactDeep } from './secrets.ts';
 import { Session } from './session.ts';
 
@@ -46,6 +47,15 @@ function readJson<T>(file: string): T | null {
     return JSON.parse(fs.readFileSync(file, 'utf8')) as T;
   } catch {
     return null; // not produced by this run
+  }
+}
+
+/** Why the control plane wants the run to stop, or null while it does not. The runner may leave a reason in the file. */
+function cancelReason(): string | null {
+  try {
+    return fs.readFileSync(path.join(CONTROL_DIR, 'cancel'), 'utf8').trim().slice(0, 300) || 'Run cancelled';
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? null : 'Run cancelled';
   }
 }
 
@@ -107,10 +117,10 @@ async function main(): Promise<number> {
   // (compose down), so it also cuts post-processing short to leave time for run.json.
   const cancel = new AbortController();
   const terminated = new AbortController();
-  const stopWatching = watchCancel(cancel, () => fs.existsSync(path.join(CONTROL_DIR, 'cancel')));
+  const stopWatching = watchCancel(cancel, cancelReason);
   for (const sig of ['SIGTERM', 'SIGINT'] as const) {
     process.on(sig, () => {
-      cancel.abort(new RunCancelled());
+      cancel.abort(new RunCancelled(cancelReason() ?? undefined));
       terminated.abort(new RunCancelled('Run cancelled during post-processing'));
     });
   }
@@ -134,7 +144,7 @@ async function main(): Promise<number> {
   const stepDones: { plan_step: string; status: Status }[] = [];
   const stepShots = new Map<string, string>();
   let evaluation: Evaluation | null = null;
-  let expectResults: boolean[] | null = null;
+  let expectResults: ExpectResult[] | null = null;
 
   const warn = (what: string, err: unknown) => fs.appendFileSync(inRun('logs', 'harness.log'), `WARN: ${what}: ${message(err)}\n`);
 
@@ -205,7 +215,7 @@ async function main(): Promise<number> {
 
     const budgetExceeded = outcome.budgetExceeded ?? false;
     if (spec.expect && !budgetExceeded) {
-      const results: boolean[] = [];
+      const results: ExpectResult[] = [];
       for (const e of spec.expect) results.push(await checkExpectation(session, e, { signal: cancel.signal }));
       expectResults = results;
     }
@@ -246,12 +256,14 @@ async function main(): Promise<number> {
     cancel.signal.throwIfAborted();
 
     // Verdict (§6.4 / §15.5) — computed before RUN_END so the event carries the real status.
-    const { claimed } = outcome;
-    status =
+    const { claimed, agentFinished = false, assertionFailed = false } = outcome;
+    const base = { claimed, summary: outcome.summary, agentFinished, budgetExceeded, expectResults };
+    const verdict =
       plan && evaluation
-        ? computePlanVerdict({ claimed, budgetExceeded, assertions, stepDones, plan, evaluation, expectResults })
-        : computeVerdict({ claimed, budgetExceeded, assertionFailed: outcome.assertionFailed ?? false, expectResults });
-    summary = outcome.summary;
+        ? computePlanVerdict({ ...base, assertions, stepDones, plan, evaluation })
+        : computeVerdict({ ...base, assertionFailed });
+    status = verdict.status;
+    summary = verdict.reason;
     decided = true;
   };
 
@@ -306,6 +318,7 @@ async function main(): Promise<number> {
   let egress: Awaited<ReturnType<typeof collectEgress>> = null;
   try {
     egress = await collectEgress(runDir, cfg.provider !== 'stub' && budget.totalTokens > 0, cancel.signal);
+    egress &&= markBackground(egress, network.hosts);
   } catch (err) {
     fail('Harness error: could not read proxy access log', err);
   }
@@ -339,6 +352,8 @@ async function main(): Promise<number> {
         run_id: cfg.runId,
         status,
         summary,
+        agent_summary: outcome.agentFinished ? outcome.summary : null,
+        expectations: expectResults,
         model: cfg.agentModel,
         chrome_version: chromeVersion,
         started_at: startedAt,

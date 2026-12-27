@@ -5,7 +5,18 @@ import { Time } from '../components/Time.tsx';
 import type { RunRow } from '../lib/api.ts';
 import { usePageTitle } from '../lib/hooks.ts';
 import { refreshRuns, useRuns } from '../lib/runsStore.ts';
-import { badgeOf, durationMs, fmtClock, fmtCount, fmtDuration, isTerminalRow, matchesStatus, statusLabel, toneOf } from '../lib/status.ts';
+import {
+  badgeOf,
+  durationMs,
+  fmtClock,
+  fmtCount,
+  fmtDuration,
+  isTerminalRow,
+  matchesStatus,
+  RUNNER_DOWN,
+  statusLabel,
+  toneOf,
+} from '../lib/status.ts';
 import { emptyState, type TableState } from '../lib/table.ts';
 import { useTableState } from '../lib/useTableState.ts';
 
@@ -99,7 +110,7 @@ function OutcomeStrip({ runs }: { runs: RunRow[] }) {
 
 /** §16.3 runs board: KPI tiles (status-group filters), outcome strip, sortable/filterable table. */
 export function RunsList() {
-  const { runs, error, updatedAt } = useRuns();
+  const { runs, error, updatedAt, runnerDown } = useRuns();
   usePageTitle('Runs');
   const [state, setState] = useTableState('');
 
@@ -155,6 +166,7 @@ export function RunsList() {
       {runs && runs.length > 0 && <OutcomeStrip runs={runs} />}
 
       {error && <Banner tone="bad">{error}</Banner>}
+      {runnerDown && !error && <Banner tone="warn">{RUNNER_DOWN}</Banner>}
       {runs === null && !error && (
         <div className="empty" role="status">
           Loading runs…

@@ -1,6 +1,6 @@
 import type { RunJson } from '../lib/api.ts';
 import { artifactUrl } from '../lib/api.ts';
-import { fmtBytes } from '../lib/status.ts';
+import { blockedCounts, fmtBytes } from '../lib/status.ts';
 import { Panel } from './Panel.tsx';
 
 export const ARTIFACT_FILES: { file: string; what: string }[] = [
@@ -23,7 +23,9 @@ export const ARTIFACT_FILES: { file: string; what: string }[] = [
 
 export function EgressPanel({ egress }: { egress: RunJson['egress'] }) {
   if (!egress) return null;
-  const denied = egress.denied.reduce((n, d) => n + d.count, 0);
+  const { page: denied, chrome } = blockedCounts(egress);
+  const page = egress.denied.filter((d) => !d.background);
+  const own = egress.denied.filter((d) => d.background);
   return (
     <Panel title="Egress" testId="egress" meta={`${egress.allowed} allowed · ${denied} blocked`}>
       <div className="gauges gauges-2">
@@ -36,7 +38,7 @@ export function EgressPanel({ egress }: { egress: RunJson['egress'] }) {
           <strong>{denied}</strong>
         </div>
       </div>
-      {egress.denied.length > 0 ? (
+      {page.length > 0 ? (
         <table className="kv-table" aria-label="Blocked hosts">
           <thead>
             <tr>
@@ -45,7 +47,7 @@ export function EgressPanel({ egress }: { egress: RunJson['egress'] }) {
             </tr>
           </thead>
           <tbody>
-            {egress.denied.map((d) => (
+            {page.map((d) => (
               <tr key={d.host} className="tone-row-bad">
                 <td className="mono">{d.host}</td>
                 <td className="mono num">{d.count}</td>
@@ -54,7 +56,15 @@ export function EgressPanel({ egress }: { egress: RunJson['egress'] }) {
           </tbody>
         </table>
       ) : (
-        <p className="hint">Nothing was blocked: every request went to an allowed host.</p>
+        <p className="hint">No page of this run asked for a host it may not reach.</p>
+      )}
+      {own.length > 0 && (
+        <details>
+          <summary>{chrome} blocked requests by Chrome itself</summary>
+          <p className="hint">
+            Routine background traffic of the browser, not of the tested site: {own.map((d) => `${d.host} ×${d.count}`).join(', ')}
+          </p>
+        </details>
       )}
     </Panel>
   );

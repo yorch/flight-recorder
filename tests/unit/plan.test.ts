@@ -15,6 +15,8 @@ const plan: Plan = {
 const evalOk: Evaluation = { criteria: [{ id: 'c1', status: 'MET', evidence: 'e', screenshots: [] }], issues: [], conclusions: 'ok' };
 const base: PlanVerdictInput = {
   claimed: 'PASSED' as const,
+  summary: 'done',
+  agentFinished: true,
   budgetExceeded: false,
   assertions: [{ criterion: 'c1', passed: true, kind: 'visible' }],
   stepDones: [
@@ -26,12 +28,13 @@ const base: PlanVerdictInput = {
   expectResults: null,
 };
 
+const held = { check: 'a', passed: true, error: null };
+const broken = { check: 'b', passed: false, error: null };
+
 describe('computePlanVerdict (§15.5 table)', () => {
   const rows: [string, Partial<typeof base>, string][] = [
     ['all green -> PASSED', {}, 'PASSED'],
     ['budget exceeded -> FAILED', { budgetExceeded: true }, 'FAILED'],
-    ['cancelled -> CANCELLED', { cancelled: true }, 'CANCELLED'],
-    ['cancelled beats everything', { cancelled: true, budgetExceeded: true }, 'CANCELLED'],
     ['failed assertion -> FAILED', { assertions: [{ criterion: 'c1', passed: false, kind: 'visible' }] }, 'FAILED'],
     ['step_done FAILED -> FAILED', { stepDones: [...base.stepDones.slice(0, 1), { plan_step: 'p2', status: 'FAILED' }] }, 'FAILED'],
     ['claimed FAILED -> FAILED', { claimed: 'FAILED' }, 'FAILED'],
@@ -69,12 +72,35 @@ describe('computePlanVerdict (§15.5 table)', () => {
       'UNVERIFIED',
     ],
     ['missing step_done -> UNVERIFIED', { stepDones: [{ plan_step: 'p1', status: 'PASSED' }] }, 'UNVERIFIED'],
-    ['expect failing -> FAILED', { expectResults: [true, false] }, 'FAILED'],
-    ['expect passing -> PASSED', { expectResults: [true, true] }, 'PASSED'],
+    ['expect failing -> FAILED', { expectResults: [held, broken] }, 'FAILED'],
+    ['expect passing -> PASSED', { expectResults: [held, held] }, 'PASSED'],
   ];
   for (const [name, over, want] of rows) {
-    it(name, () => assert.equal(computePlanVerdict({ ...base, ...over }), want));
+    it(name, () => assert.equal(computePlanVerdict({ ...base, ...over }).status, want));
   }
+
+  it('says why, naming every cause', () => {
+    const why = (over: Partial<PlanVerdictInput>) => computePlanVerdict({ ...base, ...over }).reason;
+    assert.equal(why({}), 'done');
+    assert.equal(
+      why({ assertions: [], stepDones: [] }),
+      'Criterion c1 (c) has no passing check that proves it. The agent never closed plan step p1. The agent never closed plan step p2.',
+    );
+    assert.equal(
+      why({
+        expectResults: [broken],
+        stepDones: [{ plan_step: 'p1', status: 'FAILED' }],
+        evaluation: {
+          criteria: [{ id: 'c1', status: 'NOT_MET', evidence: 'blank page', screenshots: [] }],
+          issues: [{ severity: 'high', title: 'Crash', description: '', plan_step: null, screenshot: null }],
+          conclusions: '',
+        },
+      }),
+      'Expectation not met: b. The agent could not complete plan step p1. The evaluator judged criterion c1 not met: blank page. High-severity issue: Crash.',
+    );
+    assert.match(why({ evaluation: { ...evalOk, criteria: [] } }), /not judged/);
+    assert.match(why({ evaluation: { ...evalOk, criteria: [{ id: 'c1', status: 'UNCLEAR', evidence: '', screenshots: [] }] } }), /unclear/);
+  });
 });
 
 describe('parsePlan (§15.2 limits)', () => {
