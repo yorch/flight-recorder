@@ -73,6 +73,30 @@ const architecture = `# Architecture
 Talks about §6.6 and §1.
 `;
 
+describe('screenshots', () => {
+  const dir = path.resolve('docs/screenshots');
+  const files = fs.readdirSync(dir);
+
+  it('points README pictures at the site and gallery links at GitHub', () => {
+    assert.equal(
+      rewriteRepoLinks('[![x](docs/screenshots/a-b.webp)](docs/screenshots/README.md)'),
+      '[![x](/flight-recorder/screenshots/a-b.webp)](https://github.com/yorch/flight-recorder/blob/main/docs/screenshots/README.md)',
+    );
+  });
+  it('shows every picture, and links only to files that exist', () => {
+    const pages = files.filter((f) => f.endsWith('.md')).map((f) => fs.readFileSync(path.join(dir, f), 'utf8'));
+    const linked = new Set(pages.flatMap((md) => [...md.matchAll(/(?:\]\(|src="|href=")([\w-]+\.(?:webp|md))/g)].map((m) => m[1])));
+    assert.deepEqual(
+      [...linked].filter((f) => !files.includes(f)),
+      [],
+    );
+    assert.deepEqual(
+      files.filter((f) => f.endsWith('.webp') && !linked.has(f)),
+      [],
+    );
+  });
+});
+
 describe('headingAnchor', () => {
   it('maps SPEC headings to stable ids', () => {
     assert.equal(headingAnchor('## 6. Agent Control Plane'), 's6');

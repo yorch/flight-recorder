@@ -56,8 +56,10 @@ scripts/coverage-gate.ts SPEC §14 CLI: aggregate floors + complete-report check
 scripts/ui-gate.ts       authenticating proxy for tunnels (+ access-jwt.ts, Cloudflare Access)
 scripts/host-env.sh      Linux settings for runner and console, as shell assignments (used by the Justfile)
 scripts/setup-test-secrets.sh  fixture login credentials; keeps existing files unless --force
+scripts/screenshots/     retakes docs/screenshots and the site poster from a live console (`bun run screenshots`)
 scripts/site/ + site/    documentation site generated from README, SPEC and ARCHITECTURE (SPEC §14.1)
 docs/ARCHITECTURE.md     structure reassessment: what lives where, what should move next
+docs/screenshots/        product screenshots (WebP) and the pages that show them
 docker/browser/          Ubuntu 26.04 + Xvfb + Openbox + Chrome kiosk (sandbox ON via seccomp_profile.json)
 docker/proxy/            Squid 7 egress proxy; gen-squid-conf builds squid.conf from the TestSpec
 Dockerfile               orchestrator image (node:26-trixie-slim + ffmpeg + xdotool)
@@ -115,6 +117,7 @@ artifacts/               gitignored run outputs
 | Fixture test credentials | `sh scripts/setup-test-secrets.sh` (writes `secrets/TEST_USER_EMAIL` and `secrets/TEST_USER_PASSWORD`; existing files are kept unless `--force`) |
 | One stub run against fixtures | `COMPOSE_OVERLAYS=tests/acceptance/compose.fixtures.yml scripts/run-test.sh specs/login.json stub//tests/stub/login.json` |
 | Live smoke | `COMPOSE_OVERLAYS=tests/acceptance/compose.fixtures.yml scripts/run-test.sh specs/login.json anthropic/claude-opus-5-5` |
+| Product screenshots | `bun run screenshots` with `FIXTURES=1 just dev` running and an empty `data/`; see `docs/screenshots/README.md`. Retake them when the console's look changes. |
 | CI workflows (GitHub Actions) | `.github/workflows/ci.yml` (fast gates on every PR and on pushes to `main`) and `.github/workflows/acceptance.yml` (nightly, `workflow_dispatch`, or PR label `run-acceptance`). Same commands as above; see SPEC §14.1. |
 | Re-run post-processing | `node src/postprocess/cli.ts artifacts/<run_id>` (inside the orchestrator image) |
 

@@ -119,6 +119,11 @@ ui-test:
 site:
     bun run site:build
 
+# Retake docs/screenshots and the site poster (needs `FIXTURES=1 just dev` and an empty data/)
+[group('site')]
+screenshots:
+    bun run screenshots
+
 # Astro dev server for the site on :4321 (regenerates the docs first)
 [group('site')]
 site-dev:

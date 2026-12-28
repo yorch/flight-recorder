@@ -13,6 +13,10 @@ The harness verifies the outcome itself. It produces a condensed video with idle
 - **Design and acceptance criteria:** [SPEC.md](SPEC.md)
 - **Working notes, status and conventions for contributors and agents:** [AGENTS.md](AGENTS.md)
 
+[![A finished run in the console: the verdict, the recording and its chapters](docs/screenshots/run-passed.webp)](docs/screenshots/README.md)
+
+**[See all screenshots](docs/screenshots/README.md)**: the runs board, plan review, a live run, the recording and the evidence.
+
 ## Requirements
 
 - Docker Desktop or Docker Engine with Compose v2+ (linux/amd64 or arm64)
@@ -50,6 +54,7 @@ COMPOSE_OVERLAYS=tests/acceptance/compose.fixtures.yml \
 | `FIXTURES=1 just dev` | runner + console wired to the bundled fixture internet (`app.test`, …) |
 | `just acceptance` | acceptance suite (`ONLY=5,7` or `SKIP=29,32` to narrow) |
 | `just last` | newest run's report and artifact path |
+| `just screenshots` | retake the [product screenshots](docs/screenshots/README.md) |
 | `just site` / `just site-dev` | build / live-edit the documentation site in `site/` |
 
 ## Running the platform end to end

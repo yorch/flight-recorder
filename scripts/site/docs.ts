@@ -163,11 +163,13 @@ export interface SiteFiles {
 
 const REPO = 'https://github.com/yorch/flight-recorder';
 
-/** Rewrites the README's repo-relative links to site routes or GitHub URLs. */
+/** Rewrites the README's repo-relative links to site routes or GitHub URLs; build-docs.ts copies the screenshots. */
 export function rewriteRepoLinks(markdown: string): string {
   return markdown
     .replace(/\]\(SPEC\.md\)/g, '](../spec/)')
     .replace(/\]\(AGENTS\.md\)/g, `](${REPO}/blob/main/AGENTS.md)`)
+    .replace(/\]\(docs\/screenshots\/([\w-]+\.webp)\)/g, '](/flight-recorder/screenshots/$1)')
+    .replace(/\]\(docs\/screenshots\/([\w-]+\.md)\)/g, `](${REPO}/blob/main/docs/screenshots/$1)`)
     .replace(/\]\(LICENSE\)/g, `](${REPO}/blob/main/LICENSE)`);
 }
 
