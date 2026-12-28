@@ -46,6 +46,13 @@ const main = (): void => {
     fs.writeFileSync(abs, content);
     console.log(`site-docs: wrote ${path.relative(ROOT, abs)} (${content.length} bytes)`);
   }
+  const shots = path.join(SITE, 'public/screenshots');
+  fs.rmSync(shots, { recursive: true, force: true });
+  fs.cpSync(path.join(ROOT, 'docs/screenshots'), shots, {
+    recursive: true,
+    filter: (src) => !src.endsWith('.md'),
+  });
+
   console.log(`site-docs: ${Object.keys(files).length} files, ${anchors.size} section anchors`);
 };
 

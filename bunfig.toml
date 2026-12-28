@@ -26,6 +26,9 @@ coveragePathIgnorePatterns = [
   'scripts/coverage-gate.ts',
   'scripts/site/build-docs.ts',
   'scripts/site/check-links.ts',
+  # Retakes the product screenshots against a live console.
+  'scripts/screenshots/capture.ts',
+  'scripts/screenshots/runs.ts',
   # Tunnel gate for the control plane: tests/unit/ui-gate.test.ts drives it as a child
   # process, which bun's coverage does not instrument.
   'scripts/ui-gate.ts',

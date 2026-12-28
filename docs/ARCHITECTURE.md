@@ -42,6 +42,7 @@ tests/
 docker/              browser/ proxy/ ui/ e2e/   (each its own image; e2e uses the repo root as context)
 scripts/             run-test.sh, setup-test-secrets.sh, coverage.ts + coverage-gate.ts (the coverage gate),
                      ui-gate.ts + access-jwt.ts (authenticating front for tunnels)
+scripts/screenshots/ capture.ts (retakes docs/screenshots from a live console) + runs.ts (its showcase runs)
 scripts/site/        docs importer (docs.ts, unit-tested) + two CLIs: build-docs.ts, check-links.ts
 spike/               architecture evidence (§13), including ~12 MB of committed video
 data/ .runner/ artifacts/ secrets/   runtime state, gitignored

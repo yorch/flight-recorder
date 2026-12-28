@@ -26,6 +26,7 @@
     "runner": "node src/runner/index.ts",
     "server": "node src/server/index.ts",
     "test:acceptance": "node tests/acceptance/run.ts",
+    "screenshots": "node scripts/screenshots/capture.ts",
     "site:docs": "bun run --cwd site docs",
     "site:dev": "bun run --cwd site dev",
     "site:build": "bun run --cwd site build"
